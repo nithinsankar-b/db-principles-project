@@ -52,8 +52,9 @@ class AppInterface(tk.Tk):
 
         btn_frame = ttk.Frame(left_frame)
         btn_frame.pack(fill="x", pady=10)
+        
         self.annotate_btn = ttk.Button(btn_frame, text="Annotate Query 🔍", command=self.on_annotate)
-        self.annotate_btn.pack(side="right")
+        self.annotate_btn.pack(pady=10)
 
         ttk.Label(left_frame, text="Annotated SQL Query:", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(10, 5))
         self.result_text = tk.Text(left_frame, height=18, state="disabled", font=("Consolas", 10), bg="#f8f9fa")
@@ -133,6 +134,32 @@ class AppInterface(tk.Tk):
         # Zoom state
         self.zoom_scale = 1.0
 
+        # Tab 3: Execution Results
+        self.results_tab = ttk.Frame(self.notebook)
+        self.notebook.add(self.results_tab, text=" Results & Stats 🚀 ")
+        
+        results_main = ttk.PanedWindow(self.results_tab, orient="vertical")
+        results_main.pack(fill="both", expand=True, padx=5, pady=5)
+        
+        # Stats Area (Top)
+        stats_frame = ttk.LabelFrame(results_main, text="Performance Statistics")
+        results_main.add(stats_frame, weight=1)
+        self.stats_text = tk.Text(stats_frame, height=4, font=("Consolas", 10), state="disabled", bg="#f1f8e9")
+        self.stats_text.pack(fill="both", expand=True, padx=5, pady=5)
+        
+        # Data Area (Bottom)
+        data_frame = ttk.LabelFrame(results_main, text="Query Results (Data)")
+        results_main.add(data_frame, weight=3)
+        data_container = ttk.Frame(data_frame)
+        data_container.pack(fill="both", expand=True)
+        self.data_tree = ttk.Treeview(data_container, selectmode="browse")
+        vsb_data = ttk.Scrollbar(data_container, orient="vertical", command=self.data_tree.yview)
+        hsb_data = ttk.Scrollbar(data_container, orient="horizontal", command=self.data_tree.xview)
+        self.data_tree.configure(yscrollcommand=vsb_data.set, xscrollcommand=hsb_data.set)
+        vsb_data.pack(side="right", fill="y")
+        hsb_data.pack(side="bottom", fill="x")
+        self.data_tree.pack(side="left", fill="both", expand=True)
+
     def on_annotate(self):
         query = self.query_text.get("1.0", "end").strip()
         if not query:
@@ -144,35 +171,63 @@ class AppInterface(tk.Tk):
 
         self.result_text.config(state="normal")
         self.result_text.delete("1.0", "end")
-        self.result_text.insert("end", "Generating Execution Plan and Visuals...")
+        self.result_text.insert("end", "Running full analysis...")
         self.result_text.config(state="disabled")
+        
+        self.stats_text.config(state="normal")
+        self.stats_text.delete("1.0", "end")
+        self.stats_text.insert("end", "Analyzing performance...")
+        self.stats_text.config(state="disabled")
+        
         self.update_idletasks()
         
         self.qep_tree.delete(*self.qep_tree.get_children())
+        self.data_tree.delete(*self.data_tree.get_children())
         self.canvas.delete("all")
+        
         self.run_annotation_cb(query, db_params, self.update_result)
 
-    def update_result(self, error, annotation_result, qep_json):
+    def update_result(self, error, annotation_result, qep_json, data_res, stats_res):
         if error:
-            print(f"[UI] Error received: {error}")
+            print(f"[UI] Error: {error}")
             messagebox.showerror("Error", error)
-            self.result_text.config(state="normal")
-            self.result_text.delete("1.0", "end")
-            self.result_text.insert("end", f"An error occurred:\n{error}")
-            self.result_text.config(state="disabled")
             return
 
-        print("[UI] Received results. Updating views.")
+        # 1. Update Annotation Text
         self.result_text.config(state="normal")
         self.result_text.delete("1.0", "end")
         self.result_text.insert("end", annotation_result)
         self.result_text.config(state="disabled")
 
+        # 2. Update Plan Tree & Graph
         if qep_json:
             plan = qep_json[0]['Plan']
             self.populate_tree("", plan)
             self.draw_graph(plan)
-            print("[UI] Tabular and Graphical views updated.")
+            
+        # 3. Update Stats
+        if stats_res:
+            self.stats_text.config(state="normal")
+            self.stats_text.delete("1.0", "end")
+            p_time = stats_res[0].get('Planning Time', 'N/A')
+            e_time = stats_res[0].get('Execution Time', 'N/A')
+            self.stats_text.insert("end", f"Planning Time: {p_time} ms\nExecution Time: {e_time} ms\n")
+            self.stats_text.config(state="disabled")
+            
+        # 4. Update Data Results
+        if data_res:
+            cols, rows = data_res
+            self.data_tree["columns"] = cols
+            self.data_tree["show"] = "headings"
+            for col in cols:
+                self.data_tree.heading(col, text=col)
+                self.data_tree.column(col, width=100)
+            for row in rows[:100]:
+                self.data_tree.insert("", "end", values=row)
+            if len(rows) > 100:
+                print(f"[UI] Truncated {len(rows)-100} rows in results view.")
+
+        print("[UI] Full results updated successfully.")
 
     def populate_tree(self, parent, node):
         node_type = node.get('Node Type', 'Unknown')
