@@ -14,6 +14,28 @@ class AppInterface(tk.Tk):
         self.create_widgets()
         print("AppInterface initialization complete.")
 
+    def on_zoom_slider(self, value):
+        target_scale = float(value)
+        factor = target_scale / self.zoom_scale if self.zoom_scale != 0 else 1.0
+
+        self.canvas.scale("all", 0, 0, factor, factor)
+        self.zoom_scale = target_scale
+        self.zoom_label.config(text=f"{int(self.zoom_scale * 100)}%")
+
+        # Show subtext only when zoom is at least 65%
+        if self.zoom_scale >= 0.65:
+            self.canvas.itemconfigure("subtext", state="normal")
+        else:
+            self.canvas.itemconfigure("subtext", state="hidden")
+
+        self._update_canvas_scrollregion()
+
+
+    def _update_canvas_scrollregion(self):
+        bbox = self.canvas.bbox("all")
+        if bbox:
+            self.canvas.config(scrollregion=(bbox[0]-40, bbox[1]-40, bbox[2]+40, bbox[3]+40))
+
     def create_widgets(self):
         # Paned Window for Layout
         main_paned = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
@@ -75,18 +97,41 @@ class AppInterface(tk.Tk):
         # Tab 2: Graphical View
         self.graph_tab = ttk.Frame(self.notebook)
         self.notebook.add(self.graph_tab, text=" Graphical View 🌿 ")
-        
+
+        # Zoom bar
+        zoom_frame = ttk.Frame(self.graph_tab)
+        zoom_frame.pack(fill="x", padx=5, pady=(5, 0))
+
+        ttk.Label(zoom_frame, text="Zoom:").pack(side="left", padx=(0, 8))
+
+        self.zoom_var = tk.DoubleVar(value=1.0)
+        self.zoom_slider = ttk.Scale(
+            zoom_frame,
+            from_=0.1,
+            to=1,
+            orient="horizontal",
+            variable=self.zoom_var,
+            command=self.on_zoom_slider
+        )
+        self.zoom_slider.pack(side="left", fill="x", expand=True)
+
+        self.zoom_label = ttk.Label(zoom_frame, text="100%")
+        self.zoom_label.pack(side="left", padx=(8, 0))
+
         self.canvas_container = ttk.Frame(self.graph_tab)
         self.canvas_container.pack(fill="both", expand=True)
-        
+
         self.canvas = tk.Canvas(self.canvas_container, bg="white", highlightthickness=0)
         self.vsb_canvas = ttk.Scrollbar(self.canvas_container, orient="vertical", command=self.canvas.yview)
         self.hsb_canvas = ttk.Scrollbar(self.canvas_container, orient="horizontal", command=self.canvas.xview)
         self.canvas.configure(yscrollcommand=self.vsb_canvas.set, xscrollcommand=self.hsb_canvas.set)
-        
+
         self.vsb_canvas.pack(side="right", fill="y")
         self.hsb_canvas.pack(side="bottom", fill="x")
         self.canvas.pack(side="left", fill="both", expand=True)
+
+        # Zoom state
+        self.zoom_scale = 1.0
 
     def on_annotate(self):
         query = self.query_text.get("1.0", "end").strip()
@@ -145,20 +190,84 @@ class AppInterface(tk.Tk):
         if 'Plans' in node:
             for child in node['Plans']:
                 self.populate_tree(item, child)
+    
+    def _count_leaves(self, node):
+        children = node.get('Plans', [])
+        if not children:
+            return 1
+        return sum(self._count_leaves(child) for child in children)
+    
+
+    def _compute_subtree_width(self, node):
+        children = node.get('Plans', [])
+        node_id = id(node)
+
+        if not children:
+            width = self.box_w
+        else:
+            child_widths = [self._compute_subtree_width(child) for child in children]
+            width = sum(child_widths) + self.h_gap * (len(children) - 1)
+            width = max(width, self.box_w)
+
+        self.subtree_widths[node_id] = width
+        return width
+    
+    def _assign_positions(self, node, left, y):
+        node_id = id(node)
+        subtree_width = self.subtree_widths[node_id]
+        x = left + subtree_width / 2
+        self.node_positions[node_id] = (x, y)
+
+        children = node.get('Plans', [])
+        if not children:
+            return
+
+        current_left = left
+        child_y = y + self.v_gap
+
+        for child in children:
+            child_width = self.subtree_widths[id(child)]
+            self._assign_positions(child, current_left, child_y)
+            current_left += child_width + self.h_gap    
 
     def draw_graph(self, plan):
         self.canvas.delete("all")
+
+        # Reset zoom state for a newly drawn graph
+        self.zoom_scale = 1.0
+        self.zoom_var.set(1.0)
+        self.zoom_label.config(text="100%")
+
         self.node_positions = {}
-        
-        # Initial call to calculate positions and drawing
-        # x_start, y_start, horizontal_spacing, vertical_spacing
-        self._calculate_node_positions(plan, 400, 50, 200, 100)
+        self.subtree_widths = {}
+
+        # Layout tuning
+        self.box_w = 170
+        self.box_h = 50
+        self.h_gap = 40
+        self.v_gap = 95
+        self.margin_x = 60
+        self.margin_y = 50
+
+        # Optional adaptive spacing for very large plans
+        leaf_count = self._count_leaves(plan)
+        self.h_gap = max(40, min(90, 1200 // max(1, leaf_count)))
+
+        # First pass: compute subtree widths
+        total_width = self._compute_subtree_width(plan)
+
+        # Center the whole tree on the canvas
+        canvas_w = max(self.canvas.winfo_width(), int(total_width + self.margin_x * 2))
+        root_left = (canvas_w - total_width) / 2
+
+        # Second pass: assign coordinates
+        self._assign_positions(plan, root_left, self.margin_y)
+
+        # Draw everything
         self._draw_nodes_and_edges(plan)
-        
+
         # Update scroll region
-        bbox = self.canvas.bbox("all")
-        if bbox:
-            self.canvas.config(scrollregion=(bbox[0]-50, bbox[1]-50, bbox[2]+50, bbox[3]+50))
+        self._update_canvas_scrollregion()
 
     def _calculate_node_positions(self, node, x, y, x_spacing, y_spacing):
         node_id = id(node)
@@ -187,27 +296,53 @@ class AppInterface(tk.Tk):
         node_id = id(node)
         x, y = self.node_positions[node_id]
         node_type = node.get('Node Type', 'Unknown')
-        
-        # Draw edges to children first (so nodes are on top)
+
+        # Draw edges to children first
         for child in node.get('Plans', []):
             cx, cy = self.node_positions[id(child)]
-            self.canvas.create_line(x, y, cx, cy, fill="#999", width=2)
+            self.canvas.create_line(
+                x, y + self.box_h / 2,
+                cx, cy - self.box_h / 2,
+                fill="#999",
+                width=2
+            )
             self._draw_nodes_and_edges(child)
-            
-        # Determine color based on type
+
+        # Determine color
         color = "#f8f9fa"
-        if 'Scan' in node_type: color = "#e8f5e9"
-        elif 'Join' in node_type or node_type == 'Nested Loop': color = "#e3f2fd"
-        elif 'Sort' in node_type: color = "#fff3e0"
-            
-        # Draw the node box
-        box_w, box_h = 140, 40
-        self.canvas.create_rectangle(x - box_w/2, y - box_h/2, x + box_w/2, y + box_h/2, 
-                                   fill=color, outline="#333", width=1.5)
-        
-        # Node Type Text
-        self.canvas.create_text(x, y - 5, text=node_type, font=("Segoe UI", 9, "bold"))
-        
-        # Cost/Rows Subtext
+        if 'Scan' in node_type:
+            color = "#e8f5e9"
+        elif 'Join' in node_type or node_type == 'Nested Loop':
+            color = "#e3f2fd"
+        elif 'Sort' in node_type:
+            color = "#fff3e0"
+        elif 'Aggregate' in node_type or 'Group' in node_type:
+            color = "#f3e5f5"
+
+        # Draw node box
+        self.canvas.create_rectangle(
+            x - self.box_w / 2, y - self.box_h / 2,
+            x + self.box_w / 2, y + self.box_h / 2,
+            fill=color, outline="#333", width=1.5
+        )
+
+        # Node type text
+        self.canvas.create_text(
+            x, y - 8,
+            text=node_type,
+            font=("Segoe UI", 9, "bold"),
+            width=self.box_w - 10
+        )
+
+        # Cost/rows subtext, tagged so it can be shown/hidden on zoom
+        subtext_state = "normal" if self.zoom_scale >= 0.65 else "hidden"
         subtext = f"Cost: {node.get('Total Cost', 0):.0f} | Rows: {node.get('Plan Rows', 0):,}"
-        self.canvas.create_text(x, y + 10, text=subtext, font=("Segoe UI", 8), fill="#555")
+        self.canvas.create_text(
+            x, y + 10,
+            text=subtext,
+            font=("Segoe UI", 8),
+            fill="#555",
+            width=self.box_w - 10,
+            tags=("subtext",),
+            state=subtext_state
+        )
