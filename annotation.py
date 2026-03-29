@@ -64,90 +64,100 @@ class QueryAnnotator:
         return nodes
 
     def annotate_query(self, query):
+        print(f"\n[Annotator] Starting annotation for query: {query[:50]}...")
         success, qep = self.get_qep(query)
         if not success:
+            print(f"[Annotator] Error: Failed to get QEP. {qep}")
             return f"Error getting QEP: {qep}", None
 
+        print("[Annotator] QEP retrieved successfully. Analyzing nodes...")
         annotations = []
         root_node = qep[0]['Plan']
         
         scans = self.extract_nodes(qep, 'Scan')
         joins = self.extract_nodes(qep, 'Join')
+        print(f"[Annotator] Found {len(scans)} scan nodes and {len(joins)} join nodes.")
 
         cost_original = root_node['Total Cost']
+        print(f"[Annotator] Base plan cost: {cost_original:.2f}")
         
         # Scans Analysis
         scan_types = {node['Node Type'] for node in scans}
+        print(f"[Annotator] Scan types present: {scan_types}")
         if "Seq Scan" in scan_types:
-             annotations.append("Tables are read using sequential scan.\\nThis is likely because no index is created on the queried columns or it is cheaper to scan sequentially than use index access for large portions of table.")
+             annotations.append("SCAN OPERATION:\n   - Tables are read using a Sequential Scan.\n   - Reason: Likely due to missing indexes or high data volume rendering a full scan more efficient.")
         if "Index Scan" in scan_types or "Index Only Scan" in scan_types:
-             annotations.append("Index scan is used to look up rows rapidly based on index conditions.")
+             annotations.append("SCAN OPERATION:\n   - Index Scan is utilized for high-speed row retrieval based on index conditions.")
         if "Bitmap Heap Scan" in scan_types:
-             annotations.append("Tables are read using a Bitmap Heap Scan combined with Bitmap Index Scan to filter multiple blocks before fetching them.")
+             annotations.append("SCAN OPERATION:\n   - Bitmap Heap Scan is employed, pre-filtering blocks via Index Scan for optimized fetching.")
         
         # Joins Analysis
         join_types = {node['Node Type'] for node in joins}
+        print(f"[Annotator] Join types present: {join_types}")
         for jtype in join_types:
             if jtype == "Hash Join":
+                print("[Annotator] Analyzing alternatives for Hash Join...")
                 alt_nl_success, alt_plan_nl = self.get_alternative_plan(query, ['enable_hashjoin', 'enable_mergejoin'])
                 alt_mj_success, alt_plan_mj = self.get_alternative_plan(query, ['enable_hashjoin', 'enable_nestloop'])
                 
-                nl_str, mj_str = "", ""
-                
+                reasons = []
                 if alt_nl_success:
                     cost_nl = alt_plan_nl[0]['Plan']['Total Cost']
+                    print(f"  - Alt (Nested Loop) cost: {cost_nl:.2f}")
                     if cost_nl > cost_original:
-                        nl_str = f"NL joins increase the estimated cost by {(cost_nl/cost_original):.2f} times"
+                        reasons.append(f"Nested Loop cost is {(cost_nl/cost_original):.2f}x higher")
                 if alt_mj_success:
                     cost_mj = alt_plan_mj[0]['Plan']['Total Cost']
+                    print(f"  - Alt (Merge Join) cost: {cost_mj:.2f}")
                     if cost_mj > cost_original:
-                        mj_str = f"merge join increases the estimated cost by {(cost_mj/cost_original):.2f} times"
+                        reasons.append(f"Merge Join cost is {(cost_mj/cost_original):.2f}x higher")
                         
-                reasons = [r for r in [nl_str, mj_str] if r]
-                res_str = " and ".join(reasons) if reasons else "it provides the most optimal execution cost"
-                
-                annotations.append(f"This join is implemented using hash join operator as {res_str}.")
+                res_str = "\n     * " + "\n     * ".join(reasons) if reasons else "\n     * It provides the most optimal execution cost."
+                annotations.append(f"JOIN OPERATION:\n   - Method: Hash Join\n   - Reason: {res_str}")
             
             elif jtype == "Nested Loop":
+                print("[Annotator] Analyzing alternatives for Nested Loop...")
                 alt_hj_success, alt_plan_hj = self.get_alternative_plan(query, ['enable_nestloop', 'enable_mergejoin'])
                 alt_mj_success, alt_plan_mj = self.get_alternative_plan(query, ['enable_nestloop', 'enable_hashjoin'])
                 
-                hj_str, mj_str = "", ""
-                
+                reasons = []
                 if alt_hj_success:
                     cost_hj = alt_plan_hj[0]['Plan']['Total Cost']
+                    print(f"  - Alt (Hash Join) cost: {cost_hj:.2f}")
                     if cost_hj > cost_original:
-                        hj_str = f"hash join increases the estimated cost by {(cost_hj/cost_original):.2f} times"
+                        reasons.append(f"Hash Join cost is {(cost_hj/cost_original):.2f}x higher")
                 if alt_mj_success:
                     cost_mj = alt_plan_mj[0]['Plan']['Total Cost']
+                    print(f"  - Alt (Merge Join) cost: {cost_mj:.2f}")
                     if cost_mj > cost_original:
-                        mj_str = f"merge join increases the estimated cost by {(cost_mj/cost_original):.2f} times"
+                        reasons.append(f"Merge Join cost is {(cost_mj/cost_original):.2f}x higher")
                         
-                reasons = [r for r in [hj_str, mj_str] if r]
-                res_str = " and ".join(reasons) if reasons else "it provides the most optimal execution cost for nested rows loops"
-                
-                annotations.append(f"This join is implemented using nested loop operator as {res_str}.")
+                res_str = "\n     * " + "\n     * ".join(reasons) if reasons else "\n     * It provides the most optimal execution cost for these datasets."
+                annotations.append(f"JOIN OPERATION:\n   - Method: Nested Loop\n   - Reason: {res_str}")
                 
             elif jtype == "Merge Join":
+                print("[Annotator] Analyzing alternatives for Merge Join...")
                 alt_hj_success, alt_plan_hj = self.get_alternative_plan(query, ['enable_mergejoin', 'enable_nestloop'])
                 alt_nl_success, alt_plan_nl = self.get_alternative_plan(query, ['enable_mergejoin', 'enable_hashjoin'])
                 
-                hj_str, nl_str = "", ""
-                
+                reasons = []
                 if alt_hj_success:
                     cost_hj = alt_plan_hj[0]['Plan']['Total Cost']
+                    print(f"  - Alt (Hash Join) cost: {cost_hj:.2f}")
                     if cost_hj > cost_original:
-                        hj_str = f"hash join increases the estimated cost by {(cost_hj/cost_original):.2f} times"
+                        reasons.append(f"Hash Join cost is {(cost_hj/cost_original):.2f}x higher")
                 if alt_nl_success:
                     cost_nl = alt_plan_nl[0]['Plan']['Total Cost']
+                    print(f"  - Alt (Nested Loop) cost: {cost_nl:.2f}")
                     if cost_nl > cost_original:
-                        nl_str = f"NL joins increase the estimated cost by {(cost_nl/cost_original):.2f} times"
+                        reasons.append(f"Nested Loop cost is {(cost_nl/cost_original):.2f}x higher")
                         
-                reasons = [r for r in [hj_str, nl_str] if r]
-                res_str = " and ".join(reasons) if reasons else "it provides the most optimal execution cost for sorted relations"
-                
-                annotations.append(f"This join is implemented using merge join operator as {res_str}.")
+                res_str = "\n     * " + "\n     * ".join(reasons) if reasons else "\n     * It provides the most optimal execution cost for sorted relations."
+                annotations.append(f"JOIN OPERATION:\n   - Method: Merge Join\n   - Reason: {res_str}")
 
-        final_annotation = query + "\\n\\n/*\\n==== Query Execution Annotations ====\\n" + "\\n".join(annotations) + "\\n=======================================\\n*/"
+        print("[Annotator] Annotation complete.")
+        header = "/*\n" + "="*40 + "\n   QUERY EXECUTION ANNOTATIONS\n" + "="*40 + "\n"
+        footer = "\n" + "="*40 + "\n*/"
+        final_annotation = query + "\n\n" + header + "\n\n".join(annotations) + footer
         
         return final_annotation, qep

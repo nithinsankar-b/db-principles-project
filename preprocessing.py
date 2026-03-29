@@ -13,14 +13,18 @@ class QueryPreprocessor:
         self.conn = None
 
     def connect(self):
+        print(f"[DB] Connecting to {self.conn_params['database']} as {self.conn_params['user']}...")
         try:
             self.conn = psycopg2.connect(**self.conn_params)
+            print("[DB] Connected successfully.")
             return True, "Connected successfully."
         except Exception as e:
+            print(f"[DB] Connection failed: {e}")
             return False, f"Connection failed: {e}"
 
     def disconnect(self):
         if self.conn:
+            print("[DB] Disconnecting from database.")
             self.conn.close()
 
     def get_connection(self):
