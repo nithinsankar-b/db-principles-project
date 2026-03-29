@@ -37,7 +37,6 @@ def test_get_qep_failure(mock_db_conn):
 def test_annotate_query_with_mock_data(mock_db_conn):
     """Check if the multi-view annotation correctly separates Step-by-Step flow from AQP analysis."""
     conn, cur = mock_db_conn
-    # Mocking QEP retrieval
     sample_plan = [{
         "Plan": {
             "Node Type": "Seq Scan",
@@ -48,7 +47,7 @@ def test_annotate_query_with_mock_data(mock_db_conn):
     cur.fetchone.return_value = [sample_plan]
     
     annotator = QueryAnnotator(conn)
-    result, qep = annotator.annotate_query("SELECT * FROM customer")
+    result, qep, node_details_map = annotator.annotate_query("SELECT * FROM customer")
     
     assert isinstance(result, dict)
     assert "Step 1: Seq Scan" in result["step_by_step"]
@@ -56,44 +55,54 @@ def test_annotate_query_with_mock_data(mock_db_conn):
     assert "customer" in result["step_by_step"]
     assert qep == sample_plan
 
+    # New format checks
+    assert isinstance(node_details_map, dict)
+    assert len(node_details_map) == 1
+    details_text = next(iter(node_details_map.values()))
+    assert "Step 1: Seq Scan" in details_text
+    assert "Relation: customer" in details_text
+    assert "Total Cost: 50.0" in details_text
+
 def test_annotate_query_with_join_aqp(mock_db_conn):
     """Verify that Join operations correctly generate multi-alternative AQP insights with master header."""
     conn, cur = mock_db_conn
     
-    # Mocking QEP for a Hash Join
     main_plan = [{
         "Plan": {
             "Node Type": "Hash Join",
             "Total Cost": 100.0,
             "Relation Name": "orders",
             "Plans": [
-                {"Node Type": "Seq Scan", "Relation Name": "customer"},
-                {"Node Type": "Seq Scan", "Relation Name": "orders"}
+                {"Node Type": "Seq Scan", "Relation Name": "customer", "Total Cost": 10.0},
+                {"Node Type": "Seq Scan", "Relation Name": "orders", "Total Cost": 20.0}
             ]
         }
     }]
     
-    # Alternative for Scans (Seq Scan vs Index Scan)
     alt_scan_plan = [{"Plan": {"Node Type": "Index Scan", "Total Cost": 150.0, "Index Name": "idx"}}]
-    
-    # Alternative 1 for Joins (Merge Join)
     alt_merge_plan = [{"Plan": {"Node Type": "Merge Join", "Total Cost": 300.0, "Relation Name": "orders"}}]
-    
-    # Alternative 2 for Joins (Nested Loop)
     alt_nl_plan = [{"Plan": {"Node Type": "Nested Loop", "Total Cost": 500.0, "Relation Name": "orders"}}]
     
     # Returns: [main_qep, aqp_scan_cust, aqp_scan_ord, aqp_join_merge, aqp_join_nl]
     cur.fetchone.side_effect = [[main_plan], [alt_scan_plan], [alt_scan_plan], [alt_merge_plan], [alt_nl_plan]]
     
     annotator = QueryAnnotator(conn)
-    result, qep = annotator.annotate_query("SELECT * FROM customer C, orders O WHERE C.id = O.cid")
+    result, qep, node_details_map = annotator.annotate_query(
+        "SELECT * FROM customer C, orders O WHERE C.id = O.cid"
+    )
     
     assert "Step 3: Hash Join" in result["step_by_step"]
-    # Master Header
     assert "--- Cost & Alternative Query Plan (AQP) Analysis ---" in result["aqp_analysis"]
-    # Consolidated labels
     assert "Step 3 Join on orders comparison:" in result["aqp_analysis"]
     assert "Alternative: Merge Join (Cost: 300.00)" in result["aqp_analysis"]
     assert "3.0x more efficient" in result["aqp_analysis"]
-    # Scan labels
     assert "Step 1 Scan on customer comparison:" in result["aqp_analysis"]
+
+    # New format checks
+    assert isinstance(node_details_map, dict)
+    assert len(node_details_map) == 3
+
+    joined_details = "\n\n".join(node_details_map.values())
+    assert "Step 3: Hash Join" in joined_details
+    assert "--- Explanation ---" in joined_details
+    assert "--- AQP Comparison ---" in joined_details

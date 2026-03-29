@@ -51,6 +51,61 @@ class QueryAnnotator:
             if self.conn:
                 self.conn.rollback()
             return False, str(e)
+    
+    def attach_node_ids(self, root_node):
+        """Attach stable UI ids to every node so tree rows and canvas nodes can refer to the same plan node."""
+        counter = {"value": 1}
+
+        def walk(node):
+            node["_ui_node_id"] = f"node_{counter['value']}"
+            counter["value"] += 1
+            for child in node.get("Plans", []):
+                walk(child)
+        walk(root_node)
+
+
+    def format_node_details(self, node, step_num, step_desc, aqp_desc):
+        """Central place to control what is shown in the Node Details panel."""
+        lines = []
+
+        node_type = node.get("Node Type", "Unknown")
+        lines.append(f"Step {step_num}: {node_type}")
+
+        if node.get("Relation Name"):
+            lines.append(f"Relation: {node.get('Relation Name')}")
+        if node.get("Alias") and node.get("Alias") != node.get("Relation Name"):
+            lines.append(f"Alias: {node.get('Alias')}")
+        if node.get("Index Name"):
+            lines.append(f"Index: {node.get('Index Name')}")
+
+        lines.append(f"Total Cost: {node.get('Total Cost', 'N/A')}")
+        lines.append(f"Estimated Rows: {node.get('Plan Rows', 'N/A')}")
+
+        if node.get("Filter"):
+            lines.append(f"Filter: {node.get('Filter')}")
+        if node.get("Index Cond"):
+            lines.append(f"Index Cond: {node.get('Index Cond')}")
+        if node.get("Hash Cond"):
+            lines.append(f"Hash Cond: {node.get('Hash Cond')}")
+        if node.get("Merge Cond"):
+            lines.append(f"Merge Cond: {node.get('Merge Cond')}")
+        if node.get("Join Filter"):
+            lines.append(f"Join Filter: {node.get('Join Filter')}")
+        if node.get("Sort Key"):
+            lines.append(f"Sort Key: {', '.join(node.get('Sort Key', []))}")
+        if node.get("Group Key"):
+            lines.append(f"Group Key: {', '.join(node.get('Group Key', []))}")
+
+        lines.append("")
+        lines.append("--- Explanation ---")
+        lines.append(step_desc)
+
+        if aqp_desc:
+            lines.append("")
+            lines.append("--- AQP Comparison ---")
+            lines.append(aqp_desc)
+
+        return "\n".join(lines)
             
     def get_step_description(self, node, step_num, query):
         """Generates detailed natural language descriptions and AQP insights for a QEP node."""
@@ -197,35 +252,48 @@ class QueryAnnotator:
         print(f"\n[Annotator] Starting deep-dive multi-view annotation for query: {query[:50]}...")
         success, qep = self.get_qep(query)
         if not success:
-            return {"error": f"Error getting QEP: {qep}"}, None
+            return {"error": f"Error getting QEP: {qep}"}, None, {}
+
+        root_plan = qep[0]['Plan']
+        self.attach_node_ids(root_plan)
 
         step_by_step = []
         aqp_analysis = []
-        
+        node_details_map = {}
+
         def traverse(node):
             if 'Plans' in node:
                 for child in node['Plans']:
                     traverse(child)
-            
+
             step_num = len(step_by_step) + 1
+            node["_step_num"] = step_num
+
             step_desc, aqp_desc = self.get_step_description(node, step_num, query)
             step_by_step.append(step_desc)
+
             if aqp_desc:
                 aqp_analysis.append(aqp_desc)
 
-        traverse(qep[0]['Plan'])
+            node_details_map[node["_ui_node_id"]] = self.format_node_details(
+                node=node,
+                step_num=step_num,
+                step_desc=step_desc,
+                aqp_desc=aqp_desc
+            )
+
+        traverse(root_plan)
 
         print("[Annotator] Deep-dive annotation complete.")
-        
-        # Format AQP Analysis with a single master header
+
         aqp_header = "--- Cost & Alternative Query Plan (AQP) Analysis ---"
         aqp_body = "\n\n".join(aqp_analysis) if aqp_analysis else "No significant AQP alternatives were found for this query execution plan."
         aqp_full = f"{aqp_header}\n\n{aqp_body}"
-        
+
         results = {
             "query": query,
             "step_by_step": "\n\n".join(step_by_step),
             "aqp_analysis": aqp_full
         }
-        
-        return results, qep
+
+        return results, qep, node_details_map

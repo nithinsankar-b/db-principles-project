@@ -10,6 +10,8 @@ class AppInterface(tk.Tk):
         self.title("SQL Query Plan Annotator")
         self.geometry("1100x700")
         self.run_annotation_cb = run_annotation_cb
+        self.tree_item_to_node_id = {}
+        self.node_details_map = {}
         print("Creating widgets...")
         self.create_widgets()
         print("AppInterface initialization complete.")
@@ -27,6 +29,12 @@ class AppInterface(tk.Tk):
             self.canvas.itemconfigure("subtext", state="normal")
         else:
             self.canvas.itemconfigure("subtext", state="hidden")
+        
+        # Show subtitle only when zoom is at least 40%
+        if self.zoom_scale >= 0.4:
+            self.canvas.itemconfigure("subtitle", state="normal")
+        else:
+            self.canvas.itemconfigure("subtitle", state="hidden")
 
         self._update_canvas_scrollregion()
 
@@ -73,9 +81,10 @@ class AppInterface(tk.Tk):
         self.result_text = tk.Text(self, state="disabled") 
 
         # Right Frame: QEP Views & Results
+        # Right Frame: QEP Views & Results
         right_frame = ttk.Frame(main_paned)
         main_paned.add(right_frame, weight=1)
-        
+
         self.notebook = ttk.Notebook(right_frame)
         self.notebook.pack(fill="both", expand=True)
 
@@ -112,10 +121,17 @@ class AppInterface(tk.Tk):
         # Tab 3: Tabular View
         self.tree_tab = ttk.Frame(self.notebook)
         self.notebook.add(self.tree_tab, text=" Tabular View 📊 ")
-        
-        tree_container = ttk.Frame(self.tree_tab)
-        tree_container.pack(fill="both", expand=True, padx=5, pady=5)
-        
+
+        tree_main = ttk.PanedWindow(self.tree_tab, orient="vertical")
+        tree_main.pack(fill="both", expand=True, padx=5, pady=5)
+
+        # Tab 3 Top: tree table
+        tree_frame = ttk.LabelFrame(tree_main, text="Plan Tree")
+        tree_main.add(tree_frame, weight=3)
+
+        tree_container = ttk.Frame(tree_frame)
+        tree_container.pack(fill="both", expand=True)
+
         self.qep_tree = ttk.Treeview(tree_container, columns=("cost", "rows"), selectmode="browse")
         self.qep_tree.heading("#0", text="Operation", anchor="w")
         self.qep_tree.heading("cost", text="Total Cost", anchor="w")
@@ -123,42 +139,87 @@ class AppInterface(tk.Tk):
         self.qep_tree.column("#0", stretch=tk.YES, minwidth=250)
         self.qep_tree.column("cost", stretch=tk.NO, width=120)
         self.qep_tree.column("rows", stretch=tk.NO, width=100)
-        
+
         self.qep_tree.tag_configure('scan', background='#e8f5e9')
         self.qep_tree.tag_configure('join', background='#e3f2fd')
         self.qep_tree.tag_configure('sort', background='#fff3e0')
         self.qep_tree.tag_configure('agg', background='#f3e5f5')
-        
+
         vsb_tree = ttk.Scrollbar(tree_container, orient="vertical", command=self.qep_tree.yview)
         hsb_tree = ttk.Scrollbar(tree_container, orient="horizontal", command=self.qep_tree.xview)
         self.qep_tree.configure(yscrollcommand=vsb_tree.set, xscrollcommand=hsb_tree.set)
         vsb_tree.pack(side="right", fill="y")
         hsb_tree.pack(side="bottom", fill="x")
         self.qep_tree.pack(side="left", fill="both", expand=True)
+        self.qep_tree.bind("<<TreeviewSelect>>", self.on_tree_select)
+
+        # Tab 3 Bottom: node details for tabular view
+        tree_details_frame = ttk.LabelFrame(tree_main, text="Node Details")
+        tree_main.add(tree_details_frame, weight=2)
+
+        self.tree_details_text = tk.Text(
+            tree_details_frame,
+            font=("Consolas", 10),
+            bg="#fcfcfc",
+            state="disabled",
+            wrap="word"
+        )
+        self.tree_details_text.pack(fill="both", expand=True, padx=5, pady=5)
 
         # Tab 4: Graphical View
         self.graph_tab = ttk.Frame(self.notebook)
         self.notebook.add(self.graph_tab, text=" Graphical View 🌿 ")
 
-        zoom_frame = ttk.Frame(self.graph_tab)
+        graph_main = ttk.PanedWindow(self.graph_tab, orient="vertical")
+        graph_main.pack(fill="both", expand=True, padx=5, pady=5)
+
+        # Tab 4 Top: graph area
+        graph_top_frame = ttk.LabelFrame(graph_main, text="Graph View")
+        graph_main.add(graph_top_frame, weight=3)
+
+        zoom_frame = ttk.Frame(graph_top_frame)
         zoom_frame.pack(fill="x", padx=5, pady=(5, 0))
+
         ttk.Label(zoom_frame, text="Zoom:").pack(side="left", padx=(0, 8))
         self.zoom_var = tk.DoubleVar(value=1.0)
-        self.zoom_slider = ttk.Scale(zoom_frame, from_=0.1, to=1, orient="horizontal", variable=self.zoom_var, command=self.on_zoom_slider)
+        self.zoom_slider = ttk.Scale(
+            zoom_frame,
+            from_=0.1,
+            to=1,
+            orient="horizontal",
+            variable=self.zoom_var,
+            command=self.on_zoom_slider
+        )
         self.zoom_slider.pack(side="left", fill="x", expand=True)
         self.zoom_label = ttk.Label(zoom_frame, text="100%")
         self.zoom_label.pack(side="left", padx=(8, 0))
-        self.canvas_container = ttk.Frame(self.graph_tab)
+
+        self.canvas_container = ttk.Frame(graph_top_frame)
         self.canvas_container.pack(fill="both", expand=True)
+
         self.canvas = tk.Canvas(self.canvas_container, bg="white", highlightthickness=0)
         self.vsb_canvas = ttk.Scrollbar(self.canvas_container, orient="vertical", command=self.canvas.yview)
         self.hsb_canvas = ttk.Scrollbar(self.canvas_container, orient="horizontal", command=self.canvas.xview)
         self.canvas.configure(yscrollcommand=self.vsb_canvas.set, xscrollcommand=self.hsb_canvas.set)
+
         self.vsb_canvas.pack(side="right", fill="y")
-        hsb_canvas = ttk.Scrollbar(self.canvas_container, orient="horizontal", command=self.canvas.xview)
-        hsb_canvas.pack(side="bottom", fill="x")
+        self.hsb_canvas.pack(side="bottom", fill="x")
         self.canvas.pack(side="left", fill="both", expand=True)
+
         self.zoom_scale = 1.0
+
+        # Tab 4 Bottom: node details for graph view
+        graph_details_frame = ttk.LabelFrame(graph_main, text="Node Details")
+        graph_main.add(graph_details_frame, weight=2)
+
+        self.graph_details_text = tk.Text(
+            graph_details_frame,
+            font=("Consolas", 10),
+            bg="#fcfcfc",
+            state="disabled",
+            wrap="word"
+        )
+        self.graph_details_text.pack(fill="both", expand=True, padx=5, pady=5)
 
         print("[UI] Initialized all tabs with final layout.")
 
@@ -183,37 +244,77 @@ class AppInterface(tk.Tk):
         self.qep_tree.delete(*self.qep_tree.get_children())
         self.data_tree.delete(*self.data_tree.get_children())
         self.canvas.delete("all")
+        self.tree_item_to_node_id = {}
+        self.node_details_map = {}
+        self.reset_all_details_text("Select a node from the graph or table to view details.")
         
         self.run_annotation_cb(query, db_params, self.update_result)
+    
+    def show_details_text(self, text):
+        current_tab = self.notebook.select()
 
-    def update_result(self, error, annotation_result, qep_json, data_res, stats_res):
+        target_widget = None
+        if current_tab == str(self.tree_tab):
+            target_widget = self.tree_details_text
+        elif current_tab == str(self.graph_tab):
+            target_widget = self.graph_details_text
+        else:
+            target_widget = self.tree_details_text  # safe default
+
+        target_widget.config(state="normal")
+        target_widget.delete("1.0", "end")
+        target_widget.insert("end", text)
+        target_widget.config(state="disabled")
+    
+    def reset_all_details_text(self, text="Select a node from the graph or table to view details."):
+        for widget in (self.tree_details_text, self.graph_details_text):
+            widget.config(state="normal")
+            widget.delete("1.0", "end")
+            widget.insert("end", text)
+            widget.config(state="disabled")
+
+
+    def show_node_details(self, node_id):
+        details = self.node_details_map.get(node_id, "No details available for this node.")
+        self.show_details_text(details)
+
+
+    def on_tree_select(self, event):
+        selection = self.qep_tree.selection()
+        if not selection:
+            return
+
+        item_id = selection[0]
+        node_id = self.tree_item_to_node_id.get(item_id)
+        if node_id:
+            self.show_node_details(node_id)
+
+    def update_result(self, error, annotation_result, qep_json, node_details_map, data_res, stats_res):
         if error:
             print(f"[UI] Error: {error}")
             messagebox.showerror("Error", error)
             return
 
-        # 1. Update Annotation Tabs (New Structured Result)
+        self.node_details_map = node_details_map or {}
+
+        # 1. Update Annotation Tabs
         if isinstance(annotation_result, dict):
-            # Step-by-Step
             self.step_text.config(state="normal")
             self.step_text.delete("1.0", "end")
             self.step_text.insert("end", annotation_result.get("step_by_step", ""))
             self.step_text.config(state="disabled")
 
-            # AQP Analysis
             self.aqp_text.config(state="normal")
             self.aqp_text.delete("1.0", "end")
             self.aqp_text.insert("end", annotation_result.get("aqp_analysis", ""))
             self.aqp_text.config(state="disabled")
 
-            # Legacy Annotated SQL (Overview)
             self.result_text.config(state="normal")
             self.result_text.delete("1.0", "end")
             full_anno = f"{annotation_result.get('query')}\n\n--- STEP-BY-STEP OVERVIEW ---\n{annotation_result.get('step_by_step')}"
             self.result_text.insert("end", full_anno)
             self.result_text.config(state="disabled")
         else:
-            # Fallback for errors or old format
             self.result_text.config(state="normal")
             self.result_text.delete("1.0", "end")
             self.result_text.insert("end", str(annotation_result))
@@ -224,7 +325,7 @@ class AppInterface(tk.Tk):
             plan = qep_json[0]['Plan']
             self.populate_tree("", plan)
             self.draw_graph(plan)
-            
+
         # 3. Update Stats
         if stats_res:
             self.stats_text.config(state="normal")
@@ -233,37 +334,47 @@ class AppInterface(tk.Tk):
             e_time = stats_res[0].get('Execution Time', 'N/A')
             self.stats_text.insert("end", f"Planning Time: {p_time} ms\nExecution Time: {e_time} ms\n")
             self.stats_text.config(state="disabled")
-            
+
         # 4. Update Data Results
         if data_res:
-            # Dynamic Column setup with horizontal scroll support
             cols, rows = data_res
             self.data_tree["columns"] = cols
             self.data_tree["show"] = "headings"
             for col in cols:
                 self.data_tree.heading(col, text=col)
-                # stretch=tk.NO is CRITICAL for horizontal scroll to work in Treeview
                 self.data_tree.column(col, width=150, stretch=tk.NO, anchor="w")
             for row in rows[:100]:
                 self.data_tree.insert("", "end", values=row)
             if len(rows) > 100:
                 print(f"[UI] Truncated {len(rows)-100} rows in results view.")
 
+        self.reset_all_details_text("Select a node from the graph or table to view details.")
         print("[UI] Full results updated successfully.")
 
     def populate_tree(self, parent, node):
         node_type = node.get('Node Type', 'Unknown')
         total_cost = f"{node.get('Total Cost', 0):.2f}"
         rows = f"{node.get('Plan Rows', 0):,}"
-        
+        ui_node_id = node.get("_ui_node_id")
+
+        display_text = node_type
+        if node_type in ("Seq Scan", "Index Scan") and node.get("Relation Name"):
+            display_text += f" on {node['Relation Name']}"
+
         tag = ''
-        if 'Scan' in node_type: tag = 'scan'
-        elif 'Join' in node_type or node_type == 'Nested Loop': tag = 'join'
-        elif 'Sort' in node_type: tag = 'sort'
-        elif 'Aggregate' in node_type or 'Group' in node_type: tag = 'agg'
-            
-        item = self.qep_tree.insert(parent, "end", text=node_type, values=(total_cost, rows), tags=(tag,))
+        if 'Scan' in node_type:
+            tag = 'scan'
+        elif 'Join' in node_type or node_type == 'Nested Loop':
+            tag = 'join'
+        elif 'Sort' in node_type:
+            tag = 'sort'
+        elif 'Aggregate' in node_type or 'Group' in node_type:
+            tag = 'agg'
+
+        item = self.qep_tree.insert(parent, "end", text=display_text, values=(total_cost, rows), tags=(tag,))
+        self.tree_item_to_node_id[item] = ui_node_id
         self.qep_tree.item(item, open=True)
+
         if 'Plans' in node:
             for child in node['Plans']:
                 self.populate_tree(item, child)
@@ -320,7 +431,7 @@ class AppInterface(tk.Tk):
 
         # Layout tuning
         self.box_w = 170
-        self.box_h = 50
+        self.box_h = 60
         self.h_gap = 40
         self.v_gap = 95
         self.margin_x = 60
@@ -346,33 +457,12 @@ class AppInterface(tk.Tk):
         # Update scroll region
         self._update_canvas_scrollregion()
 
-    def _calculate_node_positions(self, node, x, y, x_spacing, y_spacing):
-        node_id = id(node)
-        children = node.get('Plans', [])
-        
-        if not children:
-            self.node_positions[node_id] = (x, y)
-            return x
-        
-        # Calculate X as the average of children's X positions
-        child_x_sum = 0
-        num_children = len(children)
-        
-        # Spread children horizontally
-        current_x = x - (num_children - 1) * x_spacing / 2
-        for child in children:
-            child_x = self._calculate_node_positions(child, current_x, y + y_spacing, x_spacing / 1.5, y_spacing)
-            child_x_sum += child_x
-            current_x += x_spacing
-            
-        final_x = child_x_sum / num_children
-        self.node_positions[node_id] = (final_x, y)
-        return final_x
-
     def _draw_nodes_and_edges(self, node):
         node_id = id(node)
         x, y = self.node_positions[node_id]
         node_type = node.get('Node Type', 'Unknown')
+        ui_node_id = node.get("_ui_node_id")
+        click_tag = f"click_{ui_node_id}"
 
         # Draw edges to children first
         for child in node.get('Plans', []):
@@ -400,26 +490,54 @@ class AppInterface(tk.Tk):
         self.canvas.create_rectangle(
             x - self.box_w / 2, y - self.box_h / 2,
             x + self.box_w / 2, y + self.box_h / 2,
-            fill=color, outline="#333", width=1.5
+            fill=color, outline="#333", width=1.5,
+            tags=(click_tag,)
         )
 
-        # Node type text
+        # Main node type text
         self.canvas.create_text(
-            x, y - 8,
+            x, y - 12,
             text=node_type,
             font=("Segoe UI", 9, "bold"),
-            width=self.box_w - 10
+            width=self.box_w - 10,
+            tags=(click_tag,)
         )
 
-        # Cost/rows subtext, tagged so it can be shown/hidden on zoom
+        # Show scanned table for Seq Scan / Index Scan
+        is_scan_node = node_type in ("Seq Scan", "Index Scan")
+        relation_name = node.get("Relation Name", "")
+        alias = node.get("Alias", "")
+
+        if is_scan_node and relation_name:
+            table_text = f"{relation_name}"
+            if alias and alias != relation_name:
+                table_text += f" ({alias})"
+
+            table_state = "normal" if self.zoom_scale >= 0.4 else "hidden"
+            self.canvas.create_text(
+                x, y + 2,
+                text=table_text,
+                font=("Segoe UI", 9, "bold"),
+                fill="#000000",
+                width=self.box_w - 10,
+                tags=(click_tag, "subtitle"),
+                state=table_state
+            )
+            subtext_y = y + 16
+        else:
+            subtext_y = y + 10
+
+        # Cost/rows subtext
         subtext_state = "normal" if self.zoom_scale >= 0.65 else "hidden"
         subtext = f"Cost: {node.get('Total Cost', 0):.0f} | Rows: {node.get('Plan Rows', 0):,}"
         self.canvas.create_text(
-            x, y + 10,
+            x, subtext_y,
             text=subtext,
             font=("Segoe UI", 8),
             fill="#555",
             width=self.box_w - 10,
-            tags=("subtext",),
+            tags=(click_tag, "subtext"),
             state=subtext_state
         )
+
+        self.canvas.tag_bind(click_tag, "<Button-1>", lambda e, nid=ui_node_id: self.show_node_details(nid))
