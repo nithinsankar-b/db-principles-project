@@ -63,6 +63,66 @@ class QueryAnnotator:
         traverse(plan_tree[0]['Plan'])
         return nodes
 
+    def _extract_tables(self, node):
+        """Extract all table names from a node and its children."""
+        tables = []
+        if node.get('Relation Name'):
+            tables.append(node.get('Relation Name'))
+        for child in node.get('Plans', []):
+            tables.extend(self._extract_tables(child))
+        return tables
+
+    def _extract_filters(self, node):
+        """Extract all filtering and join conditions from a node."""
+        filters = []
+        if node.get('Index Cond'):
+            filters.append(f"Index: {node.get('Index Cond')}")
+        if node.get('Filter'):
+            filters.append(f"Filter: {node.get('Filter')}")
+        if node.get('Hash Cond'):
+            filters.append(f"Join Condition: {node.get('Hash Cond')}")
+        if node.get('Merge Cond'):
+            filters.append(f"Join Condition: {node.get('Merge Cond')}")
+        if node.get('Join Filter'):
+            filters.append(f"Join Filter: {node.get('Join Filter')}")
+        if node.get('Recheck Cond'):
+            filters.append(f"Recheck: {node.get('Recheck Cond')}")
+        return filters
+
+    def _build_execution_steps(self, root_node):
+        """Build a detailed step-by-step execution plan trace."""
+        steps = []
+
+        def traverse(node, depth):
+            # Process children first (bottom-up order)
+            for child in node.get('Plans', []):
+                traverse(child, depth + 1)
+            
+            operation = node.get('Node Type', 'Unknown')
+            tables = self._extract_tables(node)
+            filters = self._extract_filters(node)
+            
+            # Build step description
+            step = f"{operation}"
+            # Only add tables for non-join operations
+            if tables and not category_match(operation, 'Join'):
+                step += f" on {', '.join(tables)}"
+            if filters:
+                step += f" ({'; '.join(filters)})"
+            
+            steps.append(step)
+
+        traverse(root_node, 0)
+        
+        # Format output
+        lines = ["EXECUTION STEPS"]
+        lines.append("=" * 70)
+        for idx, step in enumerate(steps, start=1):
+            lines.append(f"STEP {idx}: {step}")
+        lines.append("=" * 70)
+        
+        return "\n".join(lines)
+
     def annotate_query(self, query):
         print(f"\n[Annotator] Starting annotation for query: {query[:50]}...")
         success, qep = self.get_qep(query)
@@ -80,6 +140,10 @@ class QueryAnnotator:
 
         cost_original = root_node['Total Cost']
         print(f"[Annotator] Base plan cost: {cost_original:.2f}")
+
+        # Step-by-step execution trace
+        step_trace = self._build_execution_steps(root_node)
+        annotations.append(step_trace)
         
         # Scans Analysis
         scan_types = {node['Node Type'] for node in scans}
