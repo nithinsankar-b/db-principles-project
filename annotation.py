@@ -52,112 +52,180 @@ class QueryAnnotator:
                 self.conn.rollback()
             return False, str(e)
             
-    def extract_nodes(self, plan_tree, node_type_category):
-        nodes = []
+    def get_step_description(self, node, step_num, query):
+        """Generates detailed natural language descriptions and AQP insights for a QEP node."""
+        node_type = node.get('Node Type', 'Unknown')
+        relation = node.get('Relation Name', 'intermediate results')
+        alias = f" (aliased as {node.get('Alias')})" if node.get('Alias') and node.get('Alias') != node.get('Relation Name') else ""
+        cost_orig = node.get('Total Cost', 0)
+        
+        step_description = f"Step {step_num}: {node_type}"
+        step_details = []
+        aqp_details = []
+
+        if 'Scan' in node_type:
+            if node_type == 'Seq Scan':
+                step_details.append(f"Sequential scan on table '{relation}'{alias}.")
+                step_details.append("Reads every row in the table from disk/memory to find matches.")
+                if 'Filter' in node:
+                    step_details.append(f"Filter condition: {node['Filter']}.")
+                
+                # AQP for Scan: Try disabling Seq Scan to see if an Index or Bitmap scan is faster
+                alt_idx_success, alt_plan_idx = self.get_alternative_plan(query, ['enable_seqscan'])
+                if alt_idx_success:
+                    alt_node = self._find_node_by_type(alt_plan_idx[0]['Plan'], ['Index Scan', 'Index Only Scan', 'Bitmap Heap Scan'])
+                    if alt_node:
+                        cost_alt = alt_node['Total Cost']
+                        aqp_entry = [f"Step {step_num} Scan on {relation} comparison:"]
+                        aqp_entry.append(f"   - Selected: Seq Scan (Cost: {cost_orig:.2f})")
+                        aqp_entry.append(f"   - Alternative: {alt_node['Node Type']} (Cost: {cost_alt:.2f})")
+                        
+                        if cost_alt > cost_orig:
+                            aqp_entry.append(f"   - Reasoning: Seq Scan is faster as it is {cost_alt - cost_orig:.2f} units cheaper than the {alt_node['Node Type']}.")
+                        else:
+                            aqp_entry.append(f"   - Insight: Even though {alt_node['Node Type']} appeared slightly cheaper during 'What-If' test, the planner opted for Seq Scan due to physical storage benefits (sequential access).")
+                        aqp_details.append("\n".join(aqp_entry))
+
+            elif node_type == 'Index Scan' or node_type == 'Index Only Scan':
+                index_name = node.get('Index Name', 'an index')
+                step_details.append(f"Uses index '{index_name}' to locate rows in '{relation}'{alias}.")
+                step_details.append(f"Condition: {node.get('Index Cond', 'Match conditions')}.")
+            elif node_type == 'Bitmap Heap Scan':
+                step_details.append(f"Fetches rows from '{relation}' using a previously created bitmap.")
+
+        elif 'Join' in node_type or node_type == 'Nested Loop':
+            step_details.append(f"Joins two datasets using the {node_type} algorithm.")
+            if node_type == 'Hash Join':
+                step_details.append("Builds a 'hash table' from the smaller input for fast row lookups.")
+                if 'Hash Cond' in node:
+                    step_details.append(f"Join Condition: {node['Hash Cond']}.")
+                
+                self._add_multi_join_aqp(aqp_details, query, node, step_num, relation)
+
+            elif node_type == 'Nested Loop':
+                step_details.append("Iterates through the outer table, searching for matches in the inner table for each row.")
+                if 'Join Filter' in node:
+                    step_details.append(f"Join Condition: {node['Join Filter']}.")
+                
+                self._add_multi_join_aqp(aqp_details, query, node, step_num, relation)
+
+            elif node_type == 'Merge Join':
+                step_details.append("Combines two sorted data streams by walking through them in parallel.")
+                if 'Merge Cond' in node:
+                    step_details.append(f"Join Condition: {node['Merge Cond']}.")
+                
+                self._add_multi_join_aqp(aqp_details, query, node, step_num, relation)
+
+        elif node_type == 'Sort':
+            keys = ", ".join(node.get('Sort Key', []))
+            step_details.append(f"Sorts intermediate results by: {keys}.")
+            step_details.append(f"Method: {node.get('Sort Method', 'Internal/External Sort')}.")
+
+        elif node_type == 'Aggregate':
+            strategy = node.get('Strategy', 'Aggregate')
+            step_details.append(f"Performs a {strategy} operation (grouping or calculating sums/counts).")
+            if 'Group Key' in node:
+                step_details.append(f"Grouping by: {', '.join(node['Group Key'])}.")
+
+        elif node_type == 'Limit':
+            step_details.append(f"Limits output to {node.get('Plan Rows')} rows.")
+
+        else:
+            step_details.append(f"Execution of {node_type} operation.")
+
+        step_out = f"{step_description}\n" + "\n".join([f"   - {d}" for d in step_details])
+        aqp_out = "\n".join(aqp_details) if aqp_details else ""
+        
+        return step_out, aqp_out
+
+    def _add_multi_join_aqp(self, aqp_list, query, node, step_num, relation):
+        """Tests multiple join alternatives and provides a structured comparison."""
+        cost_orig = node['Total Cost']
+        current_type = node['Node Type']
+        aqp_entry = [f"Step {step_num} Join on {relation} comparison:"]
+        aqp_entry.append(f"   - Selected Approach: {current_type} (Cost: {cost_orig:.2f})")
+        
+        alternatives = []
+        
+        # Test 1: Try disabling the current method
+        disable_map = {
+            'Hash Join': ['enable_hashjoin'],
+            'Nested Loop': ['enable_nestloop'],
+            'Merge Join': ['enable_mergejoin']
+        }
+        
+        s1, p1 = self.get_alternative_plan(query, disable_map.get(current_type, []))
+        if s1:
+            alt1 = p1[0]['Plan']
+            alt1_type = alt1.get('Node Type', 'Alternative')
+            alt1_cost = alt1.get('Total Cost', 0)
+            alternatives.append((alt1_type, alt1_cost))
+            
+            # Test 2: Try disabling both current and the first alternative to find a 3rd option
+            if alt1_type in disable_map:
+                s2, p2 = self.get_alternative_plan(query, disable_map[current_type] + disable_map[alt1_type])
+                if s2:
+                    alt2 = p2[0]['Plan']
+                    alt2_type = alt2.get('Node Type', 'Alternative')
+                    alt2_cost = alt2.get('Total Cost', 0)
+                    if alt2_type != alt1_type:
+                        alternatives.append((alt2_type, alt2_cost))
+
+        for alt_type, alt_cost in alternatives:
+            aqp_entry.append(f"   - Alternative: {alt_type} (Cost: {alt_cost:.2f})")
+            diff_ratio = alt_cost / cost_orig if cost_orig > 0 else 0
+            if alt_cost > cost_orig:
+                aqp_entry.append(f"     -> Faster selection by {alt_cost - cost_orig:.2f} units ({diff_ratio:.1f}x more efficient).")
+            else:
+                aqp_entry.append(f"     -> Theory shows {alt_type} could be cheaper, but planner stayed with {current_type} due to settings.")
+
+        aqp_list.append("\n".join(aqp_entry))
+
+
+    def _find_node_by_type(self, node, target_types):
+        """Recursively search for a node type in a plan tree."""
+        if node.get('Node Type') in target_types:
+            return node
+        if 'Plans' in node:
+            for child in node['Plans']:
+                found = self._find_node_by_type(child, target_types)
+                if found:
+                    return found
+        return None
+
+    def annotate_query(self, query):
+        print(f"\n[Annotator] Starting deep-dive multi-view annotation for query: {query[:50]}...")
+        success, qep = self.get_qep(query)
+        if not success:
+            return {"error": f"Error getting QEP: {qep}"}, None
+
+        step_by_step = []
+        aqp_analysis = []
+        
         def traverse(node):
-            if category_match(node['Node Type'], node_type_category):
-                nodes.append(node)
             if 'Plans' in node:
                 for child in node['Plans']:
                     traverse(child)
-        traverse(plan_tree[0]['Plan'])
-        return nodes
-
-    def annotate_query(self, query):
-        print(f"\n[Annotator] Starting annotation for query: {query[:50]}...")
-        success, qep = self.get_qep(query)
-        if not success:
-            print(f"[Annotator] Error: Failed to get QEP. {qep}")
-            return f"Error getting QEP: {qep}", None
-
-        print("[Annotator] QEP retrieved successfully. Analyzing nodes...")
-        annotations = []
-        root_node = qep[0]['Plan']
-        
-        scans = self.extract_nodes(qep, 'Scan')
-        joins = self.extract_nodes(qep, 'Join')
-        print(f"[Annotator] Found {len(scans)} scan nodes and {len(joins)} join nodes.")
-
-        cost_original = root_node['Total Cost']
-        print(f"[Annotator] Base plan cost: {cost_original:.2f}")
-        
-        # Scans Analysis
-        scan_types = {node['Node Type'] for node in scans}
-        print(f"[Annotator] Scan types present: {scan_types}")
-        if "Seq Scan" in scan_types:
-             annotations.append("SCAN OPERATION:\n   - Tables are read using a Sequential Scan.\n   - Reason: Likely due to missing indexes or high data volume rendering a full scan more efficient.")
-        if "Index Scan" in scan_types or "Index Only Scan" in scan_types:
-             annotations.append("SCAN OPERATION:\n   - Index Scan is utilized for high-speed row retrieval based on index conditions.")
-        if "Bitmap Heap Scan" in scan_types:
-             annotations.append("SCAN OPERATION:\n   - Bitmap Heap Scan is employed, pre-filtering blocks via Index Scan for optimized fetching.")
-        
-        # Joins Analysis
-        join_types = {node['Node Type'] for node in joins}
-        print(f"[Annotator] Join types present: {join_types}")
-        for jtype in join_types:
-            if jtype == "Hash Join":
-                print("[Annotator] Analyzing alternatives for Hash Join...")
-                alt_nl_success, alt_plan_nl = self.get_alternative_plan(query, ['enable_hashjoin', 'enable_mergejoin'])
-                alt_mj_success, alt_plan_mj = self.get_alternative_plan(query, ['enable_hashjoin', 'enable_nestloop'])
-                
-                reasons = []
-                if alt_nl_success:
-                    cost_nl = alt_plan_nl[0]['Plan']['Total Cost']
-                    print(f"  - Alt (Nested Loop) cost: {cost_nl:.2f}")
-                    if cost_nl > cost_original:
-                        reasons.append(f"Nested Loop cost is {(cost_nl/cost_original):.2f}x higher")
-                if alt_mj_success:
-                    cost_mj = alt_plan_mj[0]['Plan']['Total Cost']
-                    print(f"  - Alt (Merge Join) cost: {cost_mj:.2f}")
-                    if cost_mj > cost_original:
-                        reasons.append(f"Merge Join cost is {(cost_mj/cost_original):.2f}x higher")
-                        
-                res_str = "\n     * " + "\n     * ".join(reasons) if reasons else "\n     * It provides the most optimal execution cost."
-                annotations.append(f"JOIN OPERATION:\n   - Method: Hash Join\n   - Reason: {res_str}")
             
-            elif jtype == "Nested Loop":
-                print("[Annotator] Analyzing alternatives for Nested Loop...")
-                alt_hj_success, alt_plan_hj = self.get_alternative_plan(query, ['enable_nestloop', 'enable_mergejoin'])
-                alt_mj_success, alt_plan_mj = self.get_alternative_plan(query, ['enable_nestloop', 'enable_hashjoin'])
-                
-                reasons = []
-                if alt_hj_success:
-                    cost_hj = alt_plan_hj[0]['Plan']['Total Cost']
-                    print(f"  - Alt (Hash Join) cost: {cost_hj:.2f}")
-                    if cost_hj > cost_original:
-                        reasons.append(f"Hash Join cost is {(cost_hj/cost_original):.2f}x higher")
-                if alt_mj_success:
-                    cost_mj = alt_plan_mj[0]['Plan']['Total Cost']
-                    print(f"  - Alt (Merge Join) cost: {cost_mj:.2f}")
-                    if cost_mj > cost_original:
-                        reasons.append(f"Merge Join cost is {(cost_mj/cost_original):.2f}x higher")
-                        
-                res_str = "\n     * " + "\n     * ".join(reasons) if reasons else "\n     * It provides the most optimal execution cost for these datasets."
-                annotations.append(f"JOIN OPERATION:\n   - Method: Nested Loop\n   - Reason: {res_str}")
-                
-            elif jtype == "Merge Join":
-                print("[Annotator] Analyzing alternatives for Merge Join...")
-                alt_hj_success, alt_plan_hj = self.get_alternative_plan(query, ['enable_mergejoin', 'enable_nestloop'])
-                alt_nl_success, alt_plan_nl = self.get_alternative_plan(query, ['enable_mergejoin', 'enable_hashjoin'])
-                
-                reasons = []
-                if alt_hj_success:
-                    cost_hj = alt_plan_hj[0]['Plan']['Total Cost']
-                    print(f"  - Alt (Hash Join) cost: {cost_hj:.2f}")
-                    if cost_hj > cost_original:
-                        reasons.append(f"Hash Join cost is {(cost_hj/cost_original):.2f}x higher")
-                if alt_nl_success:
-                    cost_nl = alt_plan_nl[0]['Plan']['Total Cost']
-                    print(f"  - Alt (Nested Loop) cost: {cost_nl:.2f}")
-                    if cost_nl > cost_original:
-                        reasons.append(f"Nested Loop cost is {(cost_nl/cost_original):.2f}x higher")
-                        
-                res_str = "\n     * " + "\n     * ".join(reasons) if reasons else "\n     * It provides the most optimal execution cost for sorted relations."
-                annotations.append(f"JOIN OPERATION:\n   - Method: Merge Join\n   - Reason: {res_str}")
+            step_num = len(step_by_step) + 1
+            step_desc, aqp_desc = self.get_step_description(node, step_num, query)
+            step_by_step.append(step_desc)
+            if aqp_desc:
+                aqp_analysis.append(aqp_desc)
 
-        print("[Annotator] Annotation complete.")
-        header = "/*\n" + "="*40 + "\n   QUERY EXECUTION ANNOTATIONS\n" + "="*40 + "\n"
-        footer = "\n" + "="*40 + "\n*/"
-        final_annotation = query + "\n\n" + header + "\n\n".join(annotations) + footer
+        traverse(qep[0]['Plan'])
+
+        print("[Annotator] Deep-dive annotation complete.")
         
-        return final_annotation, qep
+        # Format AQP Analysis with a single master header
+        aqp_header = "--- Cost & Alternative Query Plan (AQP) Analysis ---"
+        aqp_body = "\n\n".join(aqp_analysis) if aqp_analysis else "No significant AQP alternatives were found for this query execution plan."
+        aqp_full = f"{aqp_header}\n\n{aqp_body}"
+        
+        results = {
+            "query": query,
+            "step_by_step": "\n\n".join(step_by_step),
+            "aqp_analysis": aqp_full
+        }
+        
+        return results, qep
