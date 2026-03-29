@@ -27,6 +27,12 @@ class AppInterface(tk.Tk):
             self.canvas.itemconfigure("subtext", state="normal")
         else:
             self.canvas.itemconfigure("subtext", state="hidden")
+        
+        # Show subtitle only when zoom is at least 40%
+        if self.zoom_scale >= 0.4:
+            self.canvas.itemconfigure("subtitle", state="normal")
+        else:
+            self.canvas.itemconfigure("subtitle", state="hidden")
 
         self._update_canvas_scrollregion()
 
@@ -233,14 +239,22 @@ class AppInterface(tk.Tk):
         node_type = node.get('Node Type', 'Unknown')
         total_cost = f"{node.get('Total Cost', 0):.2f}"
         rows = f"{node.get('Plan Rows', 0):,}"
-        
+
+        display_text = node_type
+        if node_type in ("Seq Scan", "Index Scan") and node.get("Relation Name"):
+            display_text += f" on {node['Relation Name']}"
+
         tag = ''
-        if 'Scan' in node_type: tag = 'scan'
-        elif 'Join' in node_type or node_type == 'Nested Loop': tag = 'join'
-        elif 'Sort' in node_type: tag = 'sort'
-        elif 'Aggregate' in node_type or 'Group' in node_type: tag = 'agg'
-            
-        item = self.qep_tree.insert(parent, "end", text=node_type, values=(total_cost, rows), tags=(tag,))
+        if 'Scan' in node_type:
+            tag = 'scan'
+        elif 'Join' in node_type or node_type == 'Nested Loop':
+            tag = 'join'
+        elif 'Sort' in node_type:
+            tag = 'sort'
+        elif 'Aggregate' in node_type or 'Group' in node_type:
+            tag = 'agg'
+
+        item = self.qep_tree.insert(parent, "end", text=display_text, values=(total_cost, rows), tags=(tag,))
         self.qep_tree.item(item, open=True)
         if 'Plans' in node:
             for child in node['Plans']:
@@ -298,7 +312,7 @@ class AppInterface(tk.Tk):
 
         # Layout tuning
         self.box_w = 170
-        self.box_h = 50
+        self.box_h = 60
         self.h_gap = 40
         self.v_gap = 95
         self.margin_x = 60
@@ -381,19 +395,44 @@ class AppInterface(tk.Tk):
             fill=color, outline="#333", width=1.5
         )
 
-        # Node type text
+        # Main node type text
         self.canvas.create_text(
-            x, y - 8,
+            x, y - 12,
             text=node_type,
             font=("Segoe UI", 9, "bold"),
             width=self.box_w - 10
         )
 
-        # Cost/rows subtext, tagged so it can be shown/hidden on zoom
+        # Show scanned table for Seq Scan / Index Scan
+        is_scan_node = node_type in ("Seq Scan", "Index Scan")
+        relation_name = node.get("Relation Name", "")
+        alias = node.get("Alias", "")
+
+        if is_scan_node and relation_name:
+            table_text = f"{relation_name}"
+            if alias and alias != relation_name:
+                table_text += f" ({alias})"
+
+            table_state = "normal" if self.zoom_scale >= 0.4 else "hidden"
+            self.canvas.create_text(
+                x, y + 2,
+                text=table_text,
+                font=("Segoe UI", 9, "bold"),
+                fill="#000000",
+                width=self.box_w - 10,
+                tags=("subtitle",),
+                state=table_state
+            )
+
+            subtext_y = y + 16
+        else:
+            subtext_y = y + 10
+
+        # Cost/rows subtext
         subtext_state = "normal" if self.zoom_scale >= 0.65 else "hidden"
         subtext = f"Cost: {node.get('Total Cost', 0):.0f} | Rows: {node.get('Plan Rows', 0):,}"
         self.canvas.create_text(
-            x, y + 10,
+            x, subtext_y,
             text=subtext,
             font=("Segoe UI", 8),
             fill="#555",
