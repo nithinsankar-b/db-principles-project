@@ -21,7 +21,7 @@ def run_project_logic(query, db_params, callback):
     # 1. Annotations & QEP
     print("[Logic] Step 1: Generating annotations...")
     annotator = QueryAnnotator(preprocessor.get_connection())
-    annotation_text, qep = annotator.annotate_query(formatted_query)
+    annotation_text, qep, node_details_map = annotator.annotate_query(formatted_query)
     
     # 2. Real Data Results
     print("[Logic] Step 2: Fetching actual results...")
@@ -34,7 +34,7 @@ def run_project_logic(query, db_params, callback):
     preprocessor.disconnect()
     
     print("[Logic] Full analysis complete. Updating UI.")
-    callback(None, annotation_text, qep, data_res if data_success else None, stats_res if stats_success else None)
+    callback(None, annotation_text, qep, node_details_map, data_res if data_success else None, stats_res if stats_success else None)
     print(f"{'='*50}\n")
 
 # Remove the separate run_execution_logic as it's now unified
