@@ -37,22 +37,21 @@ class AppInterface(tk.Tk):
         self.result_text = tk.Text(left_frame, height=18, state="disabled", font=("Consolas", 10), bg="#f8f9fa")
         self.result_text.pack(fill="both", expand=True)
 
-        # Right Frame: QEP Tree
+        # Right Frame: QEP Views (Tabbed)
         right_frame = ttk.Frame(main_paned)
         main_paned.add(right_frame, weight=1)
         
-        ttk.Label(right_frame, text="Execution Plan Tree:", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 5))
-        
-        # Scrollbars for Treeview
-        tree_frame = ttk.Frame(right_frame)
-        tree_frame.pack(fill="both", expand=True)
-        
-        # Style the Treeview
-        style = ttk.Style()
-        style.configure("Treeview", font=("Segoe UI", 10), rowheight=25)
-        style.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"))
+        self.notebook = ttk.Notebook(right_frame)
+        self.notebook.pack(fill="both", expand=True)
 
-        self.qep_tree = ttk.Treeview(tree_frame, columns=("cost", "rows"), selectmode="browse")
+        # Tab 1: Tabular View
+        self.tree_tab = ttk.Frame(self.notebook)
+        self.notebook.add(self.tree_tab, text=" Tabular View 📊 ")
+        
+        tree_container = ttk.Frame(self.tree_tab)
+        tree_container.pack(fill="both", expand=True, padx=5, pady=5)
+        
+        self.qep_tree = ttk.Treeview(tree_container, columns=("cost", "rows"), selectmode="browse")
         self.qep_tree.heading("#0", text="Operation", anchor="w")
         self.qep_tree.heading("cost", text="Total Cost", anchor="w")
         self.qep_tree.heading("rows", text="Est. Rows", anchor="w")
@@ -60,19 +59,34 @@ class AppInterface(tk.Tk):
         self.qep_tree.column("cost", stretch=tk.NO, width=120)
         self.qep_tree.column("rows", stretch=tk.NO, width=100)
         
-        # Color tags for tree nodes
-        self.qep_tree.tag_configure('scan', background='#e8f5e9') # Greenish
-        self.qep_tree.tag_configure('join', background='#e3f2fd') # Bluish
-        self.qep_tree.tag_configure('sort', background='#fff3e0') # Orangish
-        self.qep_tree.tag_configure('agg', background='#f3e5f5')  # Purplish
+        self.qep_tree.tag_configure('scan', background='#e8f5e9')
+        self.qep_tree.tag_configure('join', background='#e3f2fd')
+        self.qep_tree.tag_configure('sort', background='#fff3e0')
+        self.qep_tree.tag_configure('agg', background='#f3e5f5')
         
-        vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.qep_tree.yview)
-        hsb = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.qep_tree.xview)
-        self.qep_tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        vsb_tree = ttk.Scrollbar(tree_container, orient="vertical", command=self.qep_tree.yview)
+        hsb_tree = ttk.Scrollbar(tree_container, orient="horizontal", command=self.qep_tree.xview)
+        self.qep_tree.configure(yscrollcommand=vsb_tree.set, xscrollcommand=hsb_tree.set)
         
-        vsb.pack(side="right", fill="y")
-        hsb.pack(side="bottom", fill="x")
+        vsb_tree.pack(side="right", fill="y")
+        hsb_tree.pack(side="bottom", fill="x")
         self.qep_tree.pack(side="left", fill="both", expand=True)
+
+        # Tab 2: Graphical View
+        self.graph_tab = ttk.Frame(self.notebook)
+        self.notebook.add(self.graph_tab, text=" Graphical View 🌿 ")
+        
+        self.canvas_container = ttk.Frame(self.graph_tab)
+        self.canvas_container.pack(fill="both", expand=True)
+        
+        self.canvas = tk.Canvas(self.canvas_container, bg="white", highlightthickness=0)
+        self.vsb_canvas = ttk.Scrollbar(self.canvas_container, orient="vertical", command=self.canvas.yview)
+        self.hsb_canvas = ttk.Scrollbar(self.canvas_container, orient="horizontal", command=self.canvas.xview)
+        self.canvas.configure(yscrollcommand=self.vsb_canvas.set, xscrollcommand=self.hsb_canvas.set)
+        
+        self.vsb_canvas.pack(side="right", fill="y")
+        self.hsb_canvas.pack(side="bottom", fill="x")
+        self.canvas.pack(side="left", fill="both", expand=True)
 
     def on_annotate(self):
         query = self.query_text.get("1.0", "end").strip()
@@ -81,16 +95,16 @@ class AppInterface(tk.Tk):
             return
 
         print(f"\n[UI] 'Annotate Query' clicked. Query length: {len(query)} characters.")
-        # DB params are now handled via config fallbacks in project.py
         db_params = {}
 
         self.result_text.config(state="normal")
         self.result_text.delete("1.0", "end")
-        self.result_text.insert("end", "Generating Execution Plan and Annotations...")
+        self.result_text.insert("end", "Generating Execution Plan and Visuals...")
         self.result_text.config(state="disabled")
         self.update_idletasks()
         
         self.qep_tree.delete(*self.qep_tree.get_children())
+        self.canvas.delete("all")
         self.run_annotation_cb(query, db_params, self.update_result)
 
     def update_result(self, error, annotation_result, qep_json):
@@ -103,34 +117,97 @@ class AppInterface(tk.Tk):
             self.result_text.config(state="disabled")
             return
 
-        print("[UI] Received results. Updating text and tree view.")
+        print("[UI] Received results. Updating views.")
         self.result_text.config(state="normal")
         self.result_text.delete("1.0", "end")
         self.result_text.insert("end", annotation_result)
         self.result_text.config(state="disabled")
 
         if qep_json:
-            self.populate_tree("", qep_json[0]['Plan'])
-            print("[UI] Results display updated.")
+            plan = qep_json[0]['Plan']
+            self.populate_tree("", plan)
+            self.draw_graph(plan)
+            print("[UI] Tabular and Graphical views updated.")
 
     def populate_tree(self, parent, node):
         node_type = node.get('Node Type', 'Unknown')
         total_cost = f"{node.get('Total Cost', 0):.2f}"
-        rows = f"{node.get('Plan Rows', 0):,}" # Format with commas
+        rows = f"{node.get('Plan Rows', 0):,}"
         
-        # Determine tag based on node type
         tag = ''
-        if 'Scan' in node_type:
-            tag = 'scan'
-        elif 'Join' in node_type or node_type == 'Nested Loop':
-            tag = 'join'
-        elif 'Sort' in node_type:
-            tag = 'sort'
-        elif 'Aggregate' in node_type or 'Group' in node_type:
-            tag = 'agg'
+        if 'Scan' in node_type: tag = 'scan'
+        elif 'Join' in node_type or node_type == 'Nested Loop': tag = 'join'
+        elif 'Sort' in node_type: tag = 'sort'
+        elif 'Aggregate' in node_type or 'Group' in node_type: tag = 'agg'
             
         item = self.qep_tree.insert(parent, "end", text=node_type, values=(total_cost, rows), tags=(tag,))
         self.qep_tree.item(item, open=True)
         if 'Plans' in node:
             for child in node['Plans']:
                 self.populate_tree(item, child)
+
+    def draw_graph(self, plan):
+        self.canvas.delete("all")
+        self.node_positions = {}
+        
+        # Initial call to calculate positions and drawing
+        # x_start, y_start, horizontal_spacing, vertical_spacing
+        self._calculate_node_positions(plan, 400, 50, 200, 100)
+        self._draw_nodes_and_edges(plan)
+        
+        # Update scroll region
+        bbox = self.canvas.bbox("all")
+        if bbox:
+            self.canvas.config(scrollregion=(bbox[0]-50, bbox[1]-50, bbox[2]+50, bbox[3]+50))
+
+    def _calculate_node_positions(self, node, x, y, x_spacing, y_spacing):
+        node_id = id(node)
+        children = node.get('Plans', [])
+        
+        if not children:
+            self.node_positions[node_id] = (x, y)
+            return x
+        
+        # Calculate X as the average of children's X positions
+        child_x_sum = 0
+        num_children = len(children)
+        
+        # Spread children horizontally
+        current_x = x - (num_children - 1) * x_spacing / 2
+        for child in children:
+            child_x = self._calculate_node_positions(child, current_x, y + y_spacing, x_spacing / 1.5, y_spacing)
+            child_x_sum += child_x
+            current_x += x_spacing
+            
+        final_x = child_x_sum / num_children
+        self.node_positions[node_id] = (final_x, y)
+        return final_x
+
+    def _draw_nodes_and_edges(self, node):
+        node_id = id(node)
+        x, y = self.node_positions[node_id]
+        node_type = node.get('Node Type', 'Unknown')
+        
+        # Draw edges to children first (so nodes are on top)
+        for child in node.get('Plans', []):
+            cx, cy = self.node_positions[id(child)]
+            self.canvas.create_line(x, y, cx, cy, fill="#999", width=2)
+            self._draw_nodes_and_edges(child)
+            
+        # Determine color based on type
+        color = "#f8f9fa"
+        if 'Scan' in node_type: color = "#e8f5e9"
+        elif 'Join' in node_type or node_type == 'Nested Loop': color = "#e3f2fd"
+        elif 'Sort' in node_type: color = "#fff3e0"
+            
+        # Draw the node box
+        box_w, box_h = 140, 40
+        self.canvas.create_rectangle(x - box_w/2, y - box_h/2, x + box_w/2, y + box_h/2, 
+                                   fill=color, outline="#333", width=1.5)
+        
+        # Node Type Text
+        self.canvas.create_text(x, y - 5, text=node_type, font=("Segoe UI", 9, "bold"))
+        
+        # Cost/Rows Subtext
+        subtext = f"Cost: {node.get('Total Cost', 0):.0f} | Rows: {node.get('Plan Rows', 0):,}"
+        self.canvas.create_text(x, y + 10, text=subtext, font=("Segoe UI", 8), fill="#555")
