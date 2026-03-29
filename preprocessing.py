@@ -1,7 +1,8 @@
 import psycopg2
+import config
 
 class QueryPreprocessor:
-    def __init__(self, host="localhost", port="5432", database="TPC-H", user="postgres", password="password"):
+    def __init__(self, host=config.DB_HOST, port=config.DB_PORT, database=config.DB_NAME, user=config.DB_USER, password=config.DB_PASS):
         self.conn_params = {
             "host": host,
             "port": port,

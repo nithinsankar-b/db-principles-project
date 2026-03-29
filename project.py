@@ -1,13 +1,14 @@
 from interface import AppInterface
 from preprocessing import QueryPreprocessor
 from annotation import QueryAnnotator
+import config
 
 def run_project_logic(query, db_params, callback):
     # Preprocessing
     preprocessor = QueryPreprocessor(
-        database=db_params.get("database", "TPC-H"),
-        user=db_params.get("user", "postgres"),
-        password=db_params.get("password", "password")
+        database=db_params.get("database", config.DB_NAME),
+        user=db_params.get("user", config.DB_USER),
+        password=db_params.get("password", config.DB_PASS)
     )
     
     success, msg = preprocessor.connect()
@@ -29,5 +30,16 @@ def run_project_logic(query, db_params, callback):
         callback(None, annotation_text, qep)
 
 if __name__ == "__main__":
-    app = AppInterface(run_project_logic)
-    app.mainloop()
+    print("Starting application...")
+    try:
+        from interface import AppInterface
+        print("Imported AppInterface successfully.")
+    except Exception as e:
+        print(f"Error importing interface: {e}")
+        
+    try:
+        app = AppInterface(run_project_logic)
+        print("AppInterface instance created. Starting mainloop...")
+        app.mainloop()
+    except Exception as e:
+        print(f"Error starting app: {e}")

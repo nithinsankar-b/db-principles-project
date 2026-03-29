@@ -1,13 +1,18 @@
 import tkinter as tk
 from tkinter import ttk, messagebox
+import config
 
 class AppInterface(tk.Tk):
     def __init__(self, run_annotation_cb):
+        print("Initializing AppInterface...")
         super().__init__()
+        print("Window created, setting title and geometry...")
         self.title("SQL Query Plan Annotator")
         self.geometry("1100x700")
         self.run_annotation_cb = run_annotation_cb
+        print("Creating widgets...")
         self.create_widgets()
+        print("AppInterface initialization complete.")
 
     def create_widgets(self):
         # Database Settings Frame
@@ -16,17 +21,17 @@ class AppInterface(tk.Tk):
         
         ttk.Label(db_frame, text="DB Name:").grid(row=0, column=0, padx=5, pady=5)
         self.db_name_entry = ttk.Entry(db_frame)
-        self.db_name_entry.insert(0, "TPC-H")
+        self.db_name_entry.insert(0, config.DB_NAME)
         self.db_name_entry.grid(row=0, column=1, padx=5, pady=5)
         
         ttk.Label(db_frame, text="User:").grid(row=0, column=2, padx=5, pady=5)
         self.db_user_entry = ttk.Entry(db_frame)
-        self.db_user_entry.insert(0, "postgres")
+        self.db_user_entry.insert(0, config.DB_USER)
         self.db_user_entry.grid(row=0, column=3, padx=5, pady=5)
         
         ttk.Label(db_frame, text="Password:").grid(row=0, column=4, padx=5, pady=5)
         self.db_pwd_entry = ttk.Entry(db_frame, show="*")
-        self.db_pwd_entry.insert(0, "password")
+        self.db_pwd_entry.insert(0, config.DB_PASS)
         self.db_pwd_entry.grid(row=0, column=5, padx=5, pady=5)
 
         # Paned Window for Layout
