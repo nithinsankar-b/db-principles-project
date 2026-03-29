@@ -4,8 +4,7 @@ from annotation import QueryAnnotator
 import config
 
 def run_project_logic(query, db_params, callback):
-    print(f"\n{'='*50}\n[Logic] Processing new request...")
-    # Preprocessing
+    print(f"\n{'='*50}\n[Logic] Initiating full analysis (Annotation + Execution)...")
     preprocessor = QueryPreprocessor(
         database=db_params.get("database", config.DB_NAME),
         user=db_params.get("user", config.DB_USER),
@@ -14,26 +13,31 @@ def run_project_logic(query, db_params, callback):
     
     success, msg = preprocessor.connect()
     if not success:
-        callback(msg, None, None)
+        callback(msg, None, None, None, None)
         return
 
-    print("[Logic] Formatting query...")
     formatted_query = preprocessor.format_query(query)
     
-    # Analyze and Annotate
-    print("[Logic] Initiating annotation...")
+    # 1. Annotations & QEP
+    print("[Logic] Step 1: Generating annotations...")
     annotator = QueryAnnotator(preprocessor.get_connection())
     annotation_text, qep = annotator.annotate_query(formatted_query)
     
+    # 2. Real Data Results
+    print("[Logic] Step 2: Fetching actual results...")
+    data_success, data_res = preprocessor.get_actual_results(formatted_query)
+    
+    # 3. Execution Stats
+    print("[Logic] Step 3: Fetching execution statistics...")
+    stats_success, stats_res = preprocessor.get_execution_stats(formatted_query)
+    
     preprocessor.disconnect()
     
-    if qep is None:
-        print("[Logic] Annotation failed.")
-        callback(annotation_text, None, None) # Errored string from annotation_query
-    else:
-        print("[Logic] Annotation successful. Sending results to UI.")
-        callback(None, annotation_text, qep)
+    print("[Logic] Full analysis complete. Updating UI.")
+    callback(None, annotation_text, qep, data_res if data_success else None, stats_res if stats_success else None)
     print(f"{'='*50}\n")
+
+# Remove the separate run_execution_logic as it's now unified
 
 if __name__ == "__main__":
     print("Starting application...")
