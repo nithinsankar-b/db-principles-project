@@ -62,18 +62,60 @@ class AppInterface(tk.Tk):
         self.annotate_btn = ttk.Button(btn_frame, text="Annotate Query 🔍", command=self.on_annotate)
         self.annotate_btn.pack(pady=10)
 
-        ttk.Label(left_frame, text="Annotated SQL Query:", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(10, 5))
-        self.result_text = tk.Text(left_frame, height=18, state="disabled", font=("Consolas", 10), bg="#f8f9fa")
-        self.result_text.pack(fill="both", expand=True)
+        ttk.Label(left_frame, text="Query Analysis & Annotations:", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(10, 5))
+        
+        # Left Notebook (Bottom) - Only AQP Analysis
+        self.left_notebook = ttk.Notebook(left_frame)
+        self.left_notebook.pack(fill="both", expand=True)
 
-        # Right Frame: QEP Views (Tabbed)
+        # Tab 1: AQP Cost Analysis
+        self.aqp_tab = ttk.Frame(self.left_notebook)
+        self.left_notebook.add(self.aqp_tab, text=" AQP Analysis & Comparisons ⚖️ ")
+        self.aqp_text = tk.Text(self.aqp_tab, font=("Segoe UI", 10), bg="#f8f9fa", state="disabled")
+        self.aqp_text.pack(fill="both", expand=True)
+
+        # We keep self.result_text as a hidden/dummy for compatibility with project.py if needed,
+        # but we won't show it in a tab.
+        self.result_text = tk.Text(self, state="disabled") 
+
+        # Right Frame: QEP Views & Results
         right_frame = ttk.Frame(main_paned)
         main_paned.add(right_frame, weight=1)
         
         self.notebook = ttk.Notebook(right_frame)
         self.notebook.pack(fill="both", expand=True)
 
-        # Tab 1: Tabular View
+        # Tab 1: Results & Stats
+        self.results_tab = ttk.Frame(self.notebook)
+        self.notebook.add(self.results_tab, text=" Results & Stats 🚀 ")
+        
+        results_main = ttk.PanedWindow(self.results_tab, orient="vertical")
+        results_main.pack(fill="both", expand=True, padx=5, pady=5)
+        
+        stats_frame = ttk.LabelFrame(results_main, text="Performance Statistics")
+        results_main.add(stats_frame, weight=1)
+        self.stats_text = tk.Text(stats_frame, height=4, font=("Consolas", 10), state="disabled", bg="#f1f8e9")
+        self.stats_text.pack(fill="both", expand=True, padx=5, pady=5)
+        
+        data_frame = ttk.LabelFrame(results_main, text="Query Results (Data)")
+        results_main.add(data_frame, weight=3)
+        data_container = ttk.Frame(data_frame)
+        data_container.pack(fill="both", expand=True)
+        self.data_tree = ttk.Treeview(data_container, selectmode="browse")
+        vsb_data = ttk.Scrollbar(data_container, orient="vertical", command=self.data_tree.yview)
+        hsb_data = ttk.Scrollbar(data_container, orient="horizontal", command=self.data_tree.xview)
+        self.data_tree.configure(yscrollcommand=vsb_data.set, xscrollcommand=hsb_data.set)
+        vsb_data.pack(side="right", fill="y")
+        hsb_data.pack(side="bottom", fill="x")
+        self.data_tree.pack(side="left", fill="both", expand=True)
+
+        # Tab 2: Step-by-Step Analysis
+        self.step_tab = ttk.Frame(self.notebook)
+        self.notebook.add(self.step_tab, text=" Step-by-Step 🚶 ")
+        self.step_text = tk.Text(self.step_tab, font=("Segoe UI", 10), bg="#ffffff", state="disabled")
+        self.step_text.pack(fill="both", expand=True, padx=5, pady=5)
+
+        # Tab 3: Tabular View
         self.tree_tab = ttk.Frame(self.notebook)
         self.notebook.add(self.tree_tab, text=" Tabular View 📊 ")
         
@@ -96,75 +138,35 @@ class AppInterface(tk.Tk):
         vsb_tree = ttk.Scrollbar(tree_container, orient="vertical", command=self.qep_tree.yview)
         hsb_tree = ttk.Scrollbar(tree_container, orient="horizontal", command=self.qep_tree.xview)
         self.qep_tree.configure(yscrollcommand=vsb_tree.set, xscrollcommand=hsb_tree.set)
-        
         vsb_tree.pack(side="right", fill="y")
         hsb_tree.pack(side="bottom", fill="x")
         self.qep_tree.pack(side="left", fill="both", expand=True)
 
-        # Tab 2: Graphical View
+        # Tab 4: Graphical View
         self.graph_tab = ttk.Frame(self.notebook)
         self.notebook.add(self.graph_tab, text=" Graphical View 🌿 ")
 
-        # Zoom bar
         zoom_frame = ttk.Frame(self.graph_tab)
         zoom_frame.pack(fill="x", padx=5, pady=(5, 0))
-
         ttk.Label(zoom_frame, text="Zoom:").pack(side="left", padx=(0, 8))
-
         self.zoom_var = tk.DoubleVar(value=1.0)
-        self.zoom_slider = ttk.Scale(
-            zoom_frame,
-            from_=0.1,
-            to=1,
-            orient="horizontal",
-            variable=self.zoom_var,
-            command=self.on_zoom_slider
-        )
+        self.zoom_slider = ttk.Scale(zoom_frame, from_=0.1, to=1, orient="horizontal", variable=self.zoom_var, command=self.on_zoom_slider)
         self.zoom_slider.pack(side="left", fill="x", expand=True)
-
         self.zoom_label = ttk.Label(zoom_frame, text="100%")
         self.zoom_label.pack(side="left", padx=(8, 0))
-
         self.canvas_container = ttk.Frame(self.graph_tab)
         self.canvas_container.pack(fill="both", expand=True)
-
         self.canvas = tk.Canvas(self.canvas_container, bg="white", highlightthickness=0)
         self.vsb_canvas = ttk.Scrollbar(self.canvas_container, orient="vertical", command=self.canvas.yview)
         self.hsb_canvas = ttk.Scrollbar(self.canvas_container, orient="horizontal", command=self.canvas.xview)
         self.canvas.configure(yscrollcommand=self.vsb_canvas.set, xscrollcommand=self.hsb_canvas.set)
-
         self.vsb_canvas.pack(side="right", fill="y")
-        self.hsb_canvas.pack(side="bottom", fill="x")
+        hsb_canvas = ttk.Scrollbar(self.canvas_container, orient="horizontal", command=self.canvas.xview)
+        hsb_canvas.pack(side="bottom", fill="x")
         self.canvas.pack(side="left", fill="both", expand=True)
-
-        # Zoom state
         self.zoom_scale = 1.0
 
-        # Tab 3: Execution Results
-        self.results_tab = ttk.Frame(self.notebook)
-        self.notebook.add(self.results_tab, text=" Results & Stats 🚀 ")
-        
-        results_main = ttk.PanedWindow(self.results_tab, orient="vertical")
-        results_main.pack(fill="both", expand=True, padx=5, pady=5)
-        
-        # Stats Area (Top)
-        stats_frame = ttk.LabelFrame(results_main, text="Performance Statistics")
-        results_main.add(stats_frame, weight=1)
-        self.stats_text = tk.Text(stats_frame, height=4, font=("Consolas", 10), state="disabled", bg="#f1f8e9")
-        self.stats_text.pack(fill="both", expand=True, padx=5, pady=5)
-        
-        # Data Area (Bottom)
-        data_frame = ttk.LabelFrame(results_main, text="Query Results (Data)")
-        results_main.add(data_frame, weight=3)
-        data_container = ttk.Frame(data_frame)
-        data_container.pack(fill="both", expand=True)
-        self.data_tree = ttk.Treeview(data_container, selectmode="browse")
-        vsb_data = ttk.Scrollbar(data_container, orient="vertical", command=self.data_tree.yview)
-        hsb_data = ttk.Scrollbar(data_container, orient="horizontal", command=self.data_tree.xview)
-        self.data_tree.configure(yscrollcommand=vsb_data.set, xscrollcommand=hsb_data.set)
-        vsb_data.pack(side="right", fill="y")
-        hsb_data.pack(side="bottom", fill="x")
-        self.data_tree.pack(side="left", fill="both", expand=True)
+        print("[UI] Initialized all tabs with final layout.")
 
     def on_annotate(self):
         query = self.query_text.get("1.0", "end").strip()
@@ -175,15 +177,12 @@ class AppInterface(tk.Tk):
         print(f"\n[UI] 'Annotate Query' clicked. Query length: {len(query)} characters.")
         db_params = {}
 
-        self.result_text.config(state="normal")
-        self.result_text.delete("1.0", "end")
-        self.result_text.insert("end", "Running full analysis...")
-        self.result_text.config(state="disabled")
-        
-        self.stats_text.config(state="normal")
-        self.stats_text.delete("1.0", "end")
-        self.stats_text.insert("end", "Analyzing performance...")
-        self.stats_text.config(state="disabled")
+        # Reset all result views
+        for text_widget in [self.result_text, self.stats_text, self.step_text, self.aqp_text]:
+            text_widget.config(state="normal")
+            text_widget.delete("1.0", "end")
+            text_widget.insert("end", "Analyzing...")
+            text_widget.config(state="disabled")
         
         self.update_idletasks()
         
@@ -199,11 +198,32 @@ class AppInterface(tk.Tk):
             messagebox.showerror("Error", error)
             return
 
-        # 1. Update Annotation Text
-        self.result_text.config(state="normal")
-        self.result_text.delete("1.0", "end")
-        self.result_text.insert("end", annotation_result)
-        self.result_text.config(state="disabled")
+        # 1. Update Annotation Tabs (New Structured Result)
+        if isinstance(annotation_result, dict):
+            # Step-by-Step
+            self.step_text.config(state="normal")
+            self.step_text.delete("1.0", "end")
+            self.step_text.insert("end", annotation_result.get("step_by_step", ""))
+            self.step_text.config(state="disabled")
+
+            # AQP Analysis
+            self.aqp_text.config(state="normal")
+            self.aqp_text.delete("1.0", "end")
+            self.aqp_text.insert("end", annotation_result.get("aqp_analysis", ""))
+            self.aqp_text.config(state="disabled")
+
+            # Legacy Annotated SQL (Overview)
+            self.result_text.config(state="normal")
+            self.result_text.delete("1.0", "end")
+            full_anno = f"{annotation_result.get('query')}\n\n--- STEP-BY-STEP OVERVIEW ---\n{annotation_result.get('step_by_step')}"
+            self.result_text.insert("end", full_anno)
+            self.result_text.config(state="disabled")
+        else:
+            # Fallback for errors or old format
+            self.result_text.config(state="normal")
+            self.result_text.delete("1.0", "end")
+            self.result_text.insert("end", str(annotation_result))
+            self.result_text.config(state="disabled")
 
         # 2. Update Plan Tree & Graph
         if qep_json:
@@ -222,12 +242,14 @@ class AppInterface(tk.Tk):
             
         # 4. Update Data Results
         if data_res:
+            # Dynamic Column setup with horizontal scroll support
             cols, rows = data_res
             self.data_tree["columns"] = cols
             self.data_tree["show"] = "headings"
             for col in cols:
                 self.data_tree.heading(col, text=col)
-                self.data_tree.column(col, width=100)
+                # stretch=tk.NO is CRITICAL for horizontal scroll to work in Treeview
+                self.data_tree.column(col, width=150, stretch=tk.NO, anchor="w")
             for row in rows[:100]:
                 self.data_tree.insert("", "end", values=row)
             if len(rows) > 100:
