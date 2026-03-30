@@ -58,6 +58,30 @@ class AppInterface(tk.Tk):
         self.query_text.insert("1.0", "select * from customer C, orders O where C.c_custkey = O.o_custkey;")
         self.query_text.pack(fill="both", expand=True)
 
+        filter_frame = ttk.LabelFrame(left_frame, text="Planner Filters")
+        filter_frame.pack(fill="x", pady=(10, 0))
+
+        ttk.Label(filter_frame, text="Join Method:").grid(row=0, column=0, sticky="w", padx=(8, 6), pady=8)
+        self.join_filter_var = tk.StringVar(value="All")
+        self.join_filter_combo = ttk.Combobox(
+            filter_frame,
+            textvariable=self.join_filter_var,
+            state="readonly",
+            values=["All", "Hash Join", "Nested Loop", "Merge Join"],
+        )
+        self.join_filter_combo.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=8)
+
+        ttk.Label(filter_frame, text="Scan Method:").grid(row=1, column=0, sticky="w", padx=(8, 6), pady=(0, 8))
+        self.scan_filter_var = tk.StringVar(value="All")
+        self.scan_filter_combo = ttk.Combobox(
+            filter_frame,
+            textvariable=self.scan_filter_var,
+            state="readonly",
+            values=["All", "Seq Scan", "Index Scan", "Index Only Scan", "Bitmap Heap Scan"],
+        )
+        self.scan_filter_combo.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=(0, 8))
+        filter_frame.columnconfigure(1, weight=1)
+
         btn_frame = ttk.Frame(left_frame)
         btn_frame.pack(fill="x", pady=10)
         
@@ -230,7 +254,10 @@ class AppInterface(tk.Tk):
             return
 
         print(f"\n[UI] 'Annotate Query' clicked. Query length: {len(query)} characters.")
-        db_params = {}
+        db_params = {
+            "join_filter": self.join_filter_var.get(),
+            "scan_filter": self.scan_filter_var.get(),
+        }
 
         # Reset all result views
         for text_widget in [self.result_text, self.stats_text, self.step_text, self.aqp_text]:
@@ -299,14 +326,19 @@ class AppInterface(tk.Tk):
 
         # 1. Update Annotation Tabs
         if isinstance(annotation_result, dict):
+            warnings = annotation_result.get("warnings", [])
+            warning_block = ""
+            if warnings:
+                warning_block = "Planner Warnings:\n" + "\n".join([f"- {msg}" for msg in warnings]) + "\n\n"
+
             self.step_text.config(state="normal")
             self.step_text.delete("1.0", "end")
-            self.step_text.insert("end", annotation_result.get("step_by_step", ""))
+            self.step_text.insert("end", warning_block + annotation_result.get("step_by_step", ""))
             self.step_text.config(state="disabled")
 
             self.aqp_text.config(state="normal")
             self.aqp_text.delete("1.0", "end")
-            self.aqp_text.insert("end", annotation_result.get("aqp_analysis", ""))
+            self.aqp_text.insert("end", warning_block + annotation_result.get("aqp_analysis", ""))
             self.aqp_text.config(state="disabled")
 
             self.result_text.config(state="normal")

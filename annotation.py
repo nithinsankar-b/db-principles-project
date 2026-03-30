@@ -1,5 +1,18 @@
 import json
 
+JOIN_PLANNER_FLAGS = {
+    'Hash Join': 'enable_hashjoin',
+    'Nested Loop': 'enable_nestloop',
+    'Merge Join': 'enable_mergejoin',
+}
+
+SCAN_PLANNER_FLAGS = {
+    'Seq Scan': 'enable_seqscan',
+    'Index Scan': 'enable_indexscan',
+    'Index Only Scan': 'enable_indexonlyscan',
+    'Bitmap Heap Scan': 'enable_bitmapscan',
+}
+
 def category_match(node_type, category):
     """Helper to check if a Node Type falls into a particular categorical group."""
     if category == 'Scan':
@@ -9,48 +22,74 @@ def category_match(node_type, category):
     return False
 
 class QueryAnnotator:
-    def __init__(self, db_conn):
+    def __init__(self, db_conn, join_filter='All', scan_filter='All'):
         self.conn = db_conn
+        self.join_filter = join_filter or 'All'
+        self.scan_filter = scan_filter or 'All'
+        self.base_disable_flags = self._build_base_disable_flags()
+        self.runtime_warnings = []
+
+    def _build_base_disable_flags(self):
+        disable_flags = []
+
+        if self.join_filter != 'All' and self.join_filter in JOIN_PLANNER_FLAGS:
+            allowed = JOIN_PLANNER_FLAGS[self.join_filter]
+            for _, flag in JOIN_PLANNER_FLAGS.items():
+                if flag != allowed:
+                    disable_flags.append(flag)
+
+        if self.scan_filter != 'All' and self.scan_filter in SCAN_PLANNER_FLAGS:
+            allowed = SCAN_PLANNER_FLAGS[self.scan_filter]
+            for _, flag in SCAN_PLANNER_FLAGS.items():
+                if flag != allowed:
+                    disable_flags.append(flag)
+
+        return sorted(set(disable_flags))
+
+    def _run_explain_with_flags(self, query, disable_flags):
+        if not self.conn:
+            return False, 'Not connected'
+
+        try:
+            cur = self.conn.cursor()
+            effective_flags = sorted(set(disable_flags))
+
+            for flag in effective_flags:
+                cur.execute(f"SET {flag} = off;")
+
+            cur.execute(f"EXPLAIN (FORMAT JSON) {query}")
+            plan = cur.fetchone()[0]
+
+            for flag in effective_flags:
+                cur.execute(f"SET {flag} = on;")
+
+            cur.close()
+            return True, plan
+        except Exception as e:
+            if self.conn:
+                self.conn.rollback()
+            return False, str(e)
 
     def get_qep(self, query):
         if not self.conn:
             return False, "Not connected to the database"
-        
-        try:
-            cur = self.conn.cursor()
-            cur.execute(f"EXPLAIN (FORMAT JSON) {query}")
-            plan = cur.fetchone()[0]
-            cur.close()
-            return True, plan
-        except Exception as e:
-            if self.conn:
-                self.conn.rollback()
-            return False, str(e)
+
+        success, plan_or_error = self._run_explain_with_flags(query, self.base_disable_flags)
+        if success:
+            return True, plan_or_error
+
+        if self.base_disable_flags:
+            self.runtime_warnings.append(
+                "Selected join/scan filter could not produce a valid constrained plan. Fell back to planner defaults for this query."
+            )
+            return self._run_explain_with_flags(query, [])
+
+        return False, plan_or_error
 
     def get_alternative_plan(self, query, disable_flags):
         """Run EXPLAIN with specific configurations disabled to find alternative costs."""
-        if not self.conn:
-            return False, "Not connected"
-        try:
-            cur = self.conn.cursor()
-            
-            # Disable specific operators
-            for flag in disable_flags:
-                cur.execute(f"SET {flag} = off;")
-            
-            cur.execute(f"EXPLAIN (FORMAT JSON) {query}")
-            plan = cur.fetchone()[0]
-            
-            # Reset configurations back to on
-            for flag in disable_flags:
-                cur.execute(f"SET {flag} = on;")
-            
-            cur.close()
-            return True, plan
-        except Exception as e:
-            if self.conn:
-                self.conn.rollback()
-            return False, str(e)
+        combined_flags = list(self.base_disable_flags) + list(disable_flags or [])
+        return self._run_explain_with_flags(query, combined_flags)
     
     def attach_node_ids(self, root_node):
         """Attach stable UI ids to every node so tree rows and canvas nodes can refer to the same plan node."""
@@ -126,20 +165,21 @@ class QueryAnnotator:
                     step_details.append(f"Filter condition: {node['Filter']}.")
                 
                 # AQP for Scan: Try disabling Seq Scan to see if an Index or Bitmap scan is faster
-                alt_idx_success, alt_plan_idx = self.get_alternative_plan(query, ['enable_seqscan'])
-                if alt_idx_success:
-                    alt_node = self._find_node_by_type(alt_plan_idx[0]['Plan'], ['Index Scan', 'Index Only Scan', 'Bitmap Heap Scan'])
-                    if alt_node:
-                        cost_alt = alt_node['Total Cost']
-                        aqp_entry = [f"Step {step_num} Scan on {relation} comparison:"]
-                        aqp_entry.append(f"   - Selected: Seq Scan (Cost: {cost_orig:.2f})")
-                        aqp_entry.append(f"   - Alternative: {alt_node['Node Type']} (Cost: {cost_alt:.2f})")
-                        
-                        if cost_alt > cost_orig:
-                            aqp_entry.append(f"   - Reasoning: Seq Scan is faster as it is {cost_alt - cost_orig:.2f} units cheaper than the {alt_node['Node Type']}.")
-                        else:
-                            aqp_entry.append(f"   - Insight: Even though {alt_node['Node Type']} appeared slightly cheaper during 'What-If' test, the planner opted for Seq Scan due to physical storage benefits (sequential access).")
-                        aqp_details.append("\n".join(aqp_entry))
+                if self.scan_filter == 'All':
+                    alt_idx_success, alt_plan_idx = self.get_alternative_plan(query, ['enable_seqscan'])
+                    if alt_idx_success:
+                        alt_node = self._find_node_by_type(alt_plan_idx[0]['Plan'], ['Index Scan', 'Index Only Scan', 'Bitmap Heap Scan'])
+                        if alt_node:
+                            cost_alt = alt_node['Total Cost']
+                            aqp_entry = [f"Step {step_num} Scan on {relation} comparison:"]
+                            aqp_entry.append(f"   - Selected: Seq Scan (Cost: {cost_orig:.2f})")
+                            aqp_entry.append(f"   - Alternative: {alt_node['Node Type']} (Cost: {cost_alt:.2f})")
+                            
+                            if cost_alt > cost_orig:
+                                aqp_entry.append(f"   - Reasoning: Seq Scan is faster as it is {cost_alt - cost_orig:.2f} units cheaper than the {alt_node['Node Type']}.")
+                            else:
+                                aqp_entry.append(f"   - Insight: Even though {alt_node['Node Type']} appeared slightly cheaper during 'What-If' test, the planner opted for Seq Scan due to physical storage benefits (sequential access).")
+                            aqp_details.append("\n".join(aqp_entry))
 
             elif node_type == 'Index Scan' or node_type == 'Index Only Scan':
                 index_name = node.get('Index Name', 'an index')
@@ -195,6 +235,9 @@ class QueryAnnotator:
 
     def _add_multi_join_aqp(self, aqp_list, query, node, step_num, relation):
         """Tests multiple join alternatives and provides a structured comparison."""
+        if self.join_filter != 'All':
+            return
+
         cost_orig = node['Total Cost']
         current_type = node['Node Type']
         aqp_entry = [f"Step {step_num} Join on {relation} comparison:"]
@@ -250,6 +293,7 @@ class QueryAnnotator:
 
     def annotate_query(self, query):
         print(f"\n[Annotator] Starting deep-dive multi-view annotation for query: {query[:50]}...")
+        self.runtime_warnings = []
         success, qep = self.get_qep(query)
         if not success:
             return {"error": f"Error getting QEP: {qep}"}, None, {}
@@ -288,12 +332,16 @@ class QueryAnnotator:
 
         aqp_header = "--- Cost & Alternative Query Plan (AQP) Analysis ---"
         aqp_body = "\n\n".join(aqp_analysis) if aqp_analysis else "No significant AQP alternatives were found for this query execution plan."
+        if self.runtime_warnings:
+            warning_lines = "\n".join([f"- {msg}" for msg in self.runtime_warnings])
+            aqp_body = f"Planner Warnings:\n{warning_lines}\n\n{aqp_body}"
         aqp_full = f"{aqp_header}\n\n{aqp_body}"
 
         results = {
             "query": query,
             "step_by_step": "\n\n".join(step_by_step),
-            "aqp_analysis": aqp_full
+            "aqp_analysis": aqp_full,
+            "warnings": list(self.runtime_warnings),
         }
 
         return results, qep, node_details_map

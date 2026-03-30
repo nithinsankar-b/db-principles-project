@@ -13,14 +13,18 @@ def run_project_logic(query, db_params, callback):
     
     success, msg = preprocessor.connect()
     if not success:
-        callback(msg, None, None, None, None)
+        callback(msg, None, None, None, None, None)
         return
 
     formatted_query = preprocessor.format_query(query)
     
     # 1. Annotations & QEP
     print("[Logic] Step 1: Generating annotations...")
-    annotator = QueryAnnotator(preprocessor.get_connection())
+    annotator = QueryAnnotator(
+        preprocessor.get_connection(),
+        join_filter=db_params.get("join_filter", "All"),
+        scan_filter=db_params.get("scan_filter", "All"),
+    )
     annotation_text, qep, node_details_map = annotator.annotate_query(formatted_query)
     
     # 2. Real Data Results
