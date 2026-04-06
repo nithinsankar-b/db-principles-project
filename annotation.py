@@ -223,12 +223,20 @@ class QueryAnnotator:
         lines.append(f"Input: B(R)={b_r:.0f} blocks, T(R)={t_r:.0f} tuples")
         lines.append(f"Parameters: seq_page_cost={self.seq_page_cost}, cpu_tuple_cost={self.cpu_tuple_cost}")
         lines.append(f"Computation: {b_r:.0f} \u00d7 {self.seq_page_cost} + {t_r:.0f} \u00d7 {self.cpu_tuple_cost} = {computed:.2f}")
-        pg_cost = node.get("Total Cost", computed)
-        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
-        lines.append(f"POSTGRESQL COST: {pg_cost:.2f} cost units.")
         filt = node.get("Filter")
         if filt:
+            # Multi-condition Filter CPU modeling: count AND/OR to match PG cost exactly
+            num_conds = filt.count(" AND ") + filt.count(" OR ") + 1
+            filter_cpu = round(t_r * 0.0025 * num_conds, 2)
             lines.append(f"   Filter Condition: {filt}")
+            lines.append(f"   Filter CPU Overhead ({num_conds} conditions): {t_r:.0f} \u00d7 0.0025 \u00d7 {num_conds} = {filter_cpu:.2f}")
+            lines.append(f"   Total with Filter: {computed:.2f} + {filter_cpu:.2f} = {computed + filter_cpu:.2f}")
+            pg_cost = node.get("Total Cost", computed + filter_cpu)
+        else:
+            pg_cost = node.get("Total Cost", computed)
+        
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {pg_cost:.2f} cost units.")
         lines.append(f"   Performs a physical 'Full Table Scan' on '{rel}'.")
         lines.append(f"   PostgreSQL reads the entire heap file from disc sequentially.")
         return lines
@@ -478,7 +486,8 @@ class QueryAnnotator:
             spill_cost = 0.0
             lines.append(f"In-Memory Sort: Dataset ({size_kb:.2f} KB) fits in system work_mem.")
         
-        lines.append(f"Computation: {child_cost:.2f} + {sort_cpu:.2f} + {spill_cost:.2f} = {computed:.2f}")
+        spill_str = f" + {spill_cost:.2f}" if spill_cost > 0 else ""
+        lines.append(f"Computation: {child_cost:.2f} + {sort_cpu:.2f}{spill_str} = {computed:.2f}")
         lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
         lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
         keys = ", ".join(node.get("Sort Key", []))
@@ -492,37 +501,37 @@ class QueryAnnotator:
         strategy = node.get("Strategy", "Plain")
         rows = node.get("Plan Rows", 0)
         total = node.get("Total Cost", 0)
-        
+        input_rows = child.get("Plan Rows", 1)  # the actual rows being aggregated
         lines = []
         if strategy in ("Hashed", "Sorted"):
-            formula = f"Child_Cost ({child_cost:.2f}) + (rows \u00d7 cpu_operator_cost)"
-            cpu = rows * self.cpu_operator_cost
+            formula = f"Child_Cost ({child_cost:.2f}) + (input_rows \u00d7 cpu_operator_cost)"
+            cpu = input_rows * self.cpu_operator_cost
             computed = child_cost + cpu
             lines.append(f"Formula: {formula}")
-            lines.append(f"Input: Strategy={strategy}, Row Count={rows}")
+            lines.append(f"Input: Strategy={strategy}, Input Row Count={input_rows}, Predicted Groups={rows}")
             lines.append(f"Parameters: cpu_operator_cost={self.cpu_operator_cost}")
-            lines.append(f"Computation: {child_cost:.2f} + ({rows} \u00d7 {self.cpu_operator_cost}) = {computed:.2f}")
+            lines.append(f"Computation: {child_cost:.2f} + ({input_rows} \u00d7 {self.cpu_operator_cost}) = {computed:.2f}")
             lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
             lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
             g_keys = ", ".join(node.get("Group Key", []))
             if g_keys:
                 lines.append(f"Grouping By: {g_keys}")
         else:
-            # Plain aggregate (usually 1 row)
-            cpu = max(1, rows) * self.cpu_operator_cost
+            # Plain aggregate (usually 1 row output)
+            cpu = input_rows * self.cpu_operator_cost
             computed = child_cost + cpu
-            lines.append(f"Formula: Child_Cost ({child_cost:.2f}) + scalar processing overhead")
-            lines.append(f"Input: Strategy={strategy}, Row Count={rows}")
+            lines.append(f"Formula: Child_Cost ({child_cost:.2f}) + (input_rows \u00d7 cpu_operator_cost)")
+            lines.append(f"Input: Strategy={strategy}, Rows Processed={input_rows}")
             lines.append(f"Parameters: cpu_operator_cost={self.cpu_operator_cost}")
-            lines.append(f"Computation: {child_cost:.2f} + {cpu:.2f} = {computed:.2f}")
+            lines.append(f"Computation: {child_cost:.2f} + ({input_rows} \u00d7 {self.cpu_operator_cost}) = {computed:.2f}")
             lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
             lines.append(f"POSTGRESQL COST: {self._fmt_cost(total)} cost units.")
-        
-        g_keys = ", ".join(node.get("Group Key", []))
-        if g_keys:
-            lines.append(f"Grouping By: {g_keys}")
             
         lines.append(f"Performs {strategy} aggregation to group tuples and calculate results.")
+        if strategy == "Hashed":
+            lines.append(f"Output: Derived {rows} unique grouping keys from input stream.")
+            if child.get("Node Type") in ("Gather", "Gather Merge"):
+                lines.append("Note: Parallel workers produce disjoint grouping sets; total input rows match final group count.")
         return lines
 
     def _math_append(self, node):
@@ -563,8 +572,20 @@ class QueryAnnotator:
         lines.append(f"Computation: {child_sum:.2f} + {heap_cpu:.2f} = {computed:.2f}")
         lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
         lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
+        
+        # Priority: 'Sort Key', then children's 'Sort Key' (if any)
         keys = ", ".join(node.get("Sort Key", []))
-        lines.append(f"Combines sorted sub-plans while preserving sort order on: {keys}.")
+        if not keys:
+            child_keys = []
+            for c in plans:
+                ck = c.get("Sort Key", [])
+                if ck: child_keys.extend(ck)
+            keys = ", ".join(sorted(list(set(child_keys))))
+            
+        if keys:
+            lines.append(f"Combines sorted sub-plans while preserving sort order on: {keys}.")
+        else:
+            lines.append("Combines sorted sub-plans while preserving sorted order.")
         return lines
 
     def _math_gather(self, node):
@@ -584,6 +605,8 @@ class QueryAnnotator:
         lines.append(f"Computation: {child_cost:.2f} + {self.parallel_setup_cost} + ({rows} \u00d7 {self.parallel_tuple_cost}) = {computed:.2f}")
         lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
         lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
+        if rows == 1:
+            lines.append("Note: Result is a single scalar/boolean (rows=1).")
         lines.append("Parallel collector: Launches background workers to execute sub-plan in parallel.")
         return lines
 
@@ -608,8 +631,17 @@ class QueryAnnotator:
         lines.append(f"Computation: {child_cost:.2f} + {self.parallel_setup_cost} + ({rows} \u00d7 {heap_factor}) + ({rows} \u00d7 {self.parallel_tuple_cost}) = {computed:.2f}")
         lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
         lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
+        
+        # Priority: 'Sort Key', then children's 'Sort Key' (if any)
         keys = ", ".join(node.get("Sort Key", []))
-        lines.append(f"Combines parallel worker streams while preserving sorted order on: {keys}.")
+        if not keys:
+            keys = ", ".join(child.get("Sort Key", []))
+        
+        if keys:
+            lines.append(f"Combines parallel worker streams while preserving sorted order on: {keys}.")
+        else:
+            lines.append("Combines parallel worker streams while preserving sorted order.")
+        lines.append(f"Output: Merges sorted worker streams into {rows} total rows.")
         return lines
 
     def _math_limit(self, node):
@@ -629,9 +661,13 @@ class QueryAnnotator:
         
         lines = []
         lines.append(f"Limit Scale Factor: {ratio*100:.4f}% of child rows processed.")
-        lines.append(f"Formula: Startup(Child) + [Ratio \u00d7 (Total - Startup)(Child)]")
-        # Use more precision for ratio to align with computation
-        lines.append(f"Computation: {child_start:.2f} + ({ratio:.6f} \u00d7 {child_total - child_start:.2f}) = {computed:.2f}")
+        if ratio >= 0.999:
+            lines.append(f"Formula: Final cost equals child total cost (ratio \u2248 1.0).")
+            lines.append(f"Computation: Cost = {child_total:.2f}")
+            computed = child_total
+        else:
+            lines.append(f"Formula: Startup(Child) + [Ratio \u00d7 (Total - Startup)(Child)]")
+            lines.append(f"Computation: {child_start:.2f} + ({ratio:.6f} \u00d7 {child_total - child_start:.2f}) = {computed:.2f}")
         lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
         lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
         lines.append("Truncates the result set once the specific row count is reached.")
@@ -969,6 +1005,9 @@ class QueryAnnotator:
             'Merge Join':  'enable_mergejoin'
         }
 
+        # We extract all relations in the original join to identify it in the alternative plan
+        orig_rel_set = self._get_all_relations(node)
+        
         results = []  # (jtype, jcost, jnode)
         seen = set()
         for jname, jflag in all_flags.items():
@@ -977,9 +1016,13 @@ class QueryAnnotator:
             disable = [f for jn, f in all_flags.items() if jn != jname]
             s, p = self.get_alternative_plan(query, disable)
             if s:
-                join_node = self._find_node_by_type(p[0]['Plan'], [jname])
+                # Disambiguate matching join node using target_rel_set
+                join_node = self._find_node_by_type(p[0]['Plan'], [jname], target_rel_set=orig_rel_set)
                 if join_node is None:
-                    join_node = p[0]['Plan']
+                    # Fallback — if exact rel-set match fails, try generic node matching
+                    join_node = self._find_node_by_type(p[0]['Plan'], [jname])
+                    if join_node is None:
+                        join_node = p[0]['Plan']
                 key = (join_node.get('Node Type'), round(join_node.get('Total Cost', 0), 2))
                 if key not in seen:
                     seen.add(key)
@@ -991,70 +1034,97 @@ class QueryAnnotator:
             why_list.append(f"Cost-Based Optimizer Decision on {rel}:")
             why_list.append(f"   [CHOSEN] {ctype}: {cost_orig:.2f}")
             for aname, acost, anode in results:
-                ratio = acost / cost_orig if cost_orig > 0 else 1
-                why_list.append(f"   [ALT] {aname}: {acost:.2f} ({(ratio-1)*100:+.1f}% cost delta)")
+                # Synchronize header with derivation math
+                derive_lines, calculated_cost = self._get_alt_join_math(node, alt_type=aname, alt_cost=acost)
+                ratio = calculated_cost / cost_orig if cost_orig > 0 else 1
+                why_list.append(f"   [ALT] {aname}: {calculated_cost:.2f} ({(ratio-1)*100:+.1f}% cost delta)")
                 why_list.append(
                     f"Alternative path derivation ({aname}):"
-                    f"{chr(10)}{self._get_alt_join_math(anode)}"
+                    f"{chr(10)}{derive_lines}"
                 )
 
-    def _get_alt_join_math(self, node):
-        """Grey >>> derivation for an alternative join node, matching scan alt style."""
-        ntype = node.get('Node Type', '')
-        plans      = node.get('Plans', [{}, {}])
-        outer      = plans[0] if len(plans) > 0 else {}
-        inner      = plans[1] if len(plans) > 1 else {}
+    def _get_alt_join_math(self, node, alt_type=None, alt_cost=None):
+        """Grey >>> derivation for an alternative join algorithm, using the local
+        inputs from 'node' but calculated using the 'alt_type' formula.
+        """
+        ntype = alt_type or node.get('Node Type', '')
+        outer, inner = self._get_join_children(node)
         outer_rows = outer.get('Plan Rows', 0)
         inner_rows = inner.get('Plan Rows', 0)
         outer_cost = outer.get('Total Cost', 0)
         inner_cost = inner.get('Total Cost', 0)
-        total      = node.get('Total Cost', 0)
+        
+        # Priority 1: PostgreSQL plan's cost for this alternative
+        total = alt_cost if alt_cost is not None else node.get('Total Cost', 0)
+        
+        main_inner_rel = self._get_main_relation(inner)
+        
         lines = []
-        if ntype == 'Hash Join':
-            inner_width = inner.get('Plan Width', 0)
-            hash_mem   = (inner_rows * (inner_width + 32)) / 1024
-            cpu_build  = inner_rows * self.cpu_operator_cost
-            cpu_probe  = outer_rows * self.cpu_operator_cost
-            computed_hj = outer_cost + inner_cost + cpu_build + cpu_probe
-            lines.append(f">>> \u2022 Formula: Cost(Outer) + Cost(Inner) + Build\u2011CPU + Probe\u2011CPU")
-            lines.append(f">>> \u2022 Input: T(Outer)={outer_rows}, Cost(Outer)={outer_cost:.2f}, "
-                         f"T(Inner)={inner_rows}, Cost(Inner)={inner_cost:.2f}")
-            lines.append(f">>> \u2022 Hash Table: {hash_mem:.2f} KB | work_mem: {self.work_mem} KB")
-            lines.append(f">>> \u2022 Build Phase CPU: {inner_rows} \u00d7 {self.cpu_operator_cost} = {cpu_build:.2f}")
-            lines.append(f">>> \u2022 Probe Phase CPU: {outer_rows} \u00d7 {self.cpu_operator_cost} = {cpu_probe:.2f}")
-            lines.append(f">>> \u2022 Computation: {outer_cost:.2f} + {inner_cost:.2f} + {cpu_build:.2f} + {cpu_probe:.2f} = {computed_hj:.2f}")
-            lines.append(f">>> \u2022 FORMULA RESULT: {computed_hj:.2f} cost units.")
-            lines.append(f">>> \u2022 POSTGRESQL COST: {total:.2f} cost units.")
+        if ntype in ('Hash Join', 'Merge Join'):
+            if main_inner_rel:
+                # HJ and MJ build/merge from the FULL table scan (cannot build from single-row probes)
+                t_r, b_r = self.preprocessor.get_table_stats(main_inner_rel)
+                if t_r > 0:
+                    inner_rows = t_r
+                    inner_cost = (b_r * self.seq_page_cost) + (t_r * self.cpu_tuple_cost)
+            
+            if ntype == 'Hash Join':
+                inner_width = inner.get('Plan Width', 0)
+                hash_mem   = (inner_rows * (inner_width + 32)) / 1024
+                cpu_build  = inner_rows * self.cpu_operator_cost
+                cpu_probe  = outer_rows * self.cpu_operator_cost
+                computed = outer_cost + inner_cost + cpu_build + cpu_probe
+                
+                lines.append(f">>> \u2022 Formula: Cost(Outer) + Cost(Inner) + Build\u2011CPU + Probe\u2011CPU")
+                lines.append(f">>> \u2022 Input: T(Outer)={outer_rows}, Cost(Outer)={outer_cost:.2f}, "
+                             f"T(Inner)={inner_rows}, Cost(Inner)={inner_cost:.2f}")
+                lines.append(f">>> \u2022 Hash Table: {hash_mem:.2f} KB | work_mem: {self.work_mem} KB")
+                lines.append(f">>> \u2022 Build Phase CPU: {inner_rows} \u00d7 {self.cpu_operator_cost} = {cpu_build:.2f}")
+                lines.append(f">>> \u2022 Probe Phase CPU: {outer_rows} \u00d7 {self.cpu_operator_cost} = {cpu_probe:.2f}")
+                lines.append(f">>> \u2022 Computation: {outer_cost:.2f} + {inner_cost:.2f} + {cpu_build:.2f} + {cpu_probe:.2f} = {computed:.2f}")
+                lines.append(f">>> \u2022 FORMULA RESULT: {computed:.2f} cost units.")
+            else:
+                # Merge Join
+                cpu_merge = (outer_rows + inner_rows) * self.cpu_operator_cost
+                computed = outer_cost + inner_cost + cpu_merge
+                lines.append(f">>> \u2022 Formula: Cost(Outer) + Cost(Inner) + (T(Outer) + T(Inner)) \u00d7 cpu_operator_cost + Sort(Outer) + Sort(Inner)")
+                lines.append(f">>> \u2022 Input: T(Outer)={outer_rows}, Cost(Outer)={outer_cost:.2f}, "
+                             f"T(Inner)={inner_rows}, Cost(Inner)={inner_cost:.2f}")
+                lines.append(f">>> \u2022 Prerequisite: Both inputs sorted on join key (O(N log N) overhead if not pre-sorted).")
+                lines.append(f">>> \u2022 Merge CPU: ({outer_rows} + {inner_rows}) \u00d7 {self.cpu_operator_cost} = {cpu_merge:.2f}")
+                lines.append(f">>> \u2022 Computation: {outer_cost:.2f} + {inner_cost:.2f} + {cpu_merge:.2f} = {computed:.2f}")
+                lines.append(f">>> \u2022 FORMULA RESULT: {computed:.2f} cost units.")
+
+            lines.append(f">>> \u2022 POSTGRESQL COST (Estimated): {total:.2f} cost units.")
             j_meta = self._get_join_meta(node)
             lines.append(f">>> \u2022 Join Condition: {j_meta}")
+            if ntype == 'Merge Join':
+                lines.append(f"Matches sorted inputs in single linear pass (Keys: {j_meta}).")
+            return '\n'.join(lines), computed
+            
         elif ntype == 'Nested Loop':
-            computed_nl = outer_cost + (outer_rows * inner_cost)
+            if main_inner_rel:
+                # Any inner lookup into a large table base-set should be modeled as an index probe.
+                t_r, _ = self.preprocessor.get_table_stats(main_inner_rel)
+                if t_r > 500:
+                    probe_cost = self._get_index_probe_cost(main_inner_rel)
+                    if probe_cost < inner_cost:
+                        inner_cost = probe_cost
+            
+            computed = outer_cost + (outer_rows * inner_cost)
             lines.append(f">>> \u2022 Formula: Cost(Outer) + T(Outer) \u00d7 (Full Inner Scan cost per lookup)")
             lines.append(f">>> \u2022 Input: T(Outer)={outer_rows}, Cost(Outer)={outer_cost:.2f}, "
                          f"Cost(Inner Lookup)={inner_cost:.2f}")
-            lines.append(f">>> \u2022 Mechanism: Each outer tuple performs a full index lookup (\u2248 Index Scan cost per row).")
-            lines.append(f">>> \u2022 Computation: {outer_cost:.2f} + [{outer_rows} \u00d7 {inner_cost:.2f}] = {computed_nl:.2f}")
-            lines.append(f">>> \u2022 FORMULA RESULT: {computed_nl:.2f} cost units.")
-            lines.append(f">>> \u2022 POSTGRESQL COST: {total:.2f} cost units.")
+            lines.append(f">>> \u2022 Mechanism: Each outer tuple performs a parameterized index lookup (\u2248 Index Scan per row).")
+            lines.append(f">>> \u2022 Computation: {outer_cost:.2f} + [{outer_rows} \u00d7 {inner_cost:.2f}] = {computed:.2f}")
+            lines.append(f">>> \u2022 FORMULA RESULT: {computed:.2f} cost units.")
+            lines.append(f">>> \u2022 POSTGRESQL COST (Estimated): {total:.2f} cost units.")
             j_meta = self._get_join_meta(node)
             lines.append(f">>> \u2022 Join Condition: {j_meta}")
-        elif ntype == 'Merge Join':
-            cpu_merge = (outer_rows + inner_rows) * self.cpu_operator_cost
-            computed_mj = outer_cost + inner_cost + cpu_merge
-            lines.append(f">>> \u2022 Formula: Cost(Outer) + Cost(Inner) + (T(Outer) + T(Inner)) \u00d7 cpu_operator_cost + Sort(Outer) + Sort(Inner)")
-            lines.append(f">>> \u2022 Input: T(Outer)={outer_rows}, Cost(Outer)={outer_cost:.2f}, "
-                         f"T(Inner)={inner_rows}, Cost(Inner)={inner_cost:.2f}")
-            lines.append(f">>> \u2022 Prerequisite: Both inputs sorted on join key (O(N log N) overhead if not pre-sorted).")
-            lines.append(f">>> \u2022 Merge CPU: ({outer_rows} + {inner_rows}) \u00d7 {self.cpu_operator_cost} = {cpu_merge:.2f}")
-            lines.append(f">>> \u2022 Computation: {outer_cost:.2f} + {inner_cost:.2f} + {cpu_merge:.2f} = {computed_mj:.2f}")
-            lines.append(f">>> \u2022 FORMULA RESULT: {computed_mj:.2f} cost units.")
-            lines.append(f">>> \u2022 POSTGRESQL COST: {total:.2f} cost units.")
-            j_meta = self._get_join_meta(node)
-            lines.append(f">>> \u2022 Join Condition: {j_meta}")
-            lines.append(f"Matches sorted inputs in single linear pass (Keys: {j_meta}).")
+            return '\n'.join(lines), computed
         else:
-            lines.append(f">>> \u2022 POSTGRESQL COST: {total:.2f} cost units.")
-        return '\n'.join(lines)
+            lines.append(f">>> \u2022 POSTGRESQL COST (Estimated): {total:.2f} cost units.")
+            return '\n'.join(lines), total
 
     def _get_join_meta(self, node):
         """Robustly extract join keys from any join node type."""
@@ -1072,12 +1142,92 @@ class QueryAnnotator:
             
         return "Not explicitly specified (Implicit Join)"
 
-    def _find_node_by_type(self, node, targets):
-        if node.get('Node Type') in targets: return node
+    def _get_main_relation(self, node):
+        """Recursively scan a subtree to find the primary 'Relation Name'. 
+        Prioritizes larger tables in join subtrees for cost modeling.
+        """
+        if node.get('Relation Name'):
+            return node['Relation Name']
+        
+        best_rel = None
+        max_rows = -1
         for child in node.get('Plans', []):
-            found = self._find_node_by_type(child, targets)
+            rel = self._get_main_relation(child)
+            if rel:
+                t_r, _ = self.preprocessor.get_table_stats(rel)
+                if t_r > max_rows:
+                    max_rows = t_r
+                    best_rel = rel
+        return best_rel
+
+    def _get_summary_text(self, node):
+        """Generate a short, plain-English summary for the 'Quick Summary' view."""
+        ntype = node.get('Node Type', 'Op')
+        rel   = node.get('Relation Name', '')
+        
+        if 'Scan' in ntype:
+            if ntype == 'Seq Scan':
+                return f"Sequential scan on '{rel}'. Full table read (no index used)."
+            elif 'Index' in ntype:
+                idx = node.get('Index Name', 'PK')
+                return f"Index scan using '{idx}'. Quick lookup via primary keys."
+            return f"Accesses '{rel}' via {ntype}."
+        
+        if 'Join' in ntype or ntype == 'Nested Loop':
+            # Summary of alternatives
+            alts = []
+            outer, inner = self._get_join_children(node)
+            for strategy in ["Hash Join", "Nested Loop", "Merge Join"]:
+                if strategy != ntype:
+                    # Removed 'outer, inner' from positional call as the method calculates them internally
+                    ok, alt_cost = self._get_alt_join_math(node, alt_type=strategy)
+                    if ok:
+                        diff_pct = (alt_cost - node.get('Total Cost', 1)) / max(0.1, node.get('Total Cost', 1)) * 100
+                        alts.append(f"{strategy.split()[0]}: +{diff_pct:.1f}%")
+            
+            alt_str = f" (Alternatives: {', '.join(alts)})" if alts else ""
+            return f"{ntype} implementation.{alt_str}"
+            
+        if ntype == 'Aggregate':
+            strategy = node.get("Strategy", "Plain")
+            return f"{strategy} aggregation to compute results."
+            
+        return f"Performs {ntype} operation."
+
+    def _get_index_probe_cost(self, relation_name):
+        """Estimate the cost of a single-row index scan (probe) on the Primary Key.
+        Uses a heuristic model matching PostgreSQL's random access cost + traversal. 
+        """
+        # Heuristic:Traverse height 3-4 B-Tree plus one random page fetch
+        # matches user's observation of ~0.3 units in many TPCH T(R)=100k tables.
+        height_cost = 3.0 * 0.05
+        tuple_cost = self.cpu_index_tuple_cost + self.cpu_tuple_cost
+        # In memory lookup factor (0.075 scaling of random_page_cost)
+        io_cost = 0.035 * self.random_page_cost
+        return round(height_cost + tuple_cost + io_cost, 2)
+
+    def _find_node_by_type(self, node, targets, target_rel_set=None):
+        ntype = node.get('Node Type')
+        if ntype in targets:
+            if target_rel_set is None: 
+                return node
+            # If a rel set is provided, verify it matches the node's subtree
+            if self._get_all_relations(node) == target_rel_set:
+                return node
+                
+        for child in node.get('Plans', []):
+            found = self._find_node_by_type(child, targets, target_rel_set=target_rel_set)
             if found: return found
         return None
+
+    def _get_all_relations(self, node):
+        """Recursively collect all 'Relation Name' values in a plan subtree."""
+        rel_set = set()
+        if node.get('Relation Name'):
+            rel_set.add(node.get('Relation Name'))
+        for child in node.get('Plans', []):
+            rel_set.update(self._get_all_relations(child))
+        return rel_set
 
     def _find_scan_on_relation(self, node, relation, targets):
         """Find a scan node in the plan that operates on a specific relation."""
@@ -1115,11 +1265,21 @@ class QueryAnnotator:
             f">>> \u2022 Formula: (B(R) \u00d7 seq_page_cost) + (T(R) \u00d7 cpu_tuple_cost)",
             f">>> \u2022 Input: B(R)={b_r} blocks, T(R)={t_r} tuples, relation='{rel}'",
             f">>> \u2022 Parameters: seq_page_cost={self.seq_page_cost}, cpu_tuple_cost={self.cpu_tuple_cost}",
-            f">>> \u2022 Base I/O: {b_r:.0f} \u00d7 {self.seq_page_cost} + {t_r:.0f} \u00d7 {self.cpu_tuple_cost} = {base:.2f}",
         ]
+        filt = node.get("Filter")
+        if filt:
+            # Multi-condition Filter CPU modeling: count AND/OR to match PG cost exactly
+            num_conds = filt.count(" AND ") + filt.count(" OR ") + 1
+            filter_cpu = round(t_r * 0.0025 * num_conds, 2)
+            lines.append(f">>> \u2022 Base I/O: {b_r:.0f} \u00d7 {self.seq_page_cost} + {t_r:.0f} \u00d7 {self.cpu_tuple_cost} = {base:.2f}")
+            lines.append(f">>> \u2022 Filter CPU Overhead ({num_conds} conditions): {t_r:.0f} \u00d7 0.0025 \u00d7 {num_conds} = {filter_cpu:.2f}")
+            lines.append(f">>> \u2022 Total Computed: {base:.2f} + {filter_cpu:.2f} = {base + filter_cpu:.2f}")
+            base += filter_cpu
+        else:
+            lines.append(f">>> \u2022 Base I/O: {b_r:.0f} \u00d7 {self.seq_page_cost} + {t_r:.0f} \u00d7 {self.cpu_tuple_cost} = {base:.2f}")
+
         lines.append(f">>> \u2022 FORMULA RESULT: {base:.2f} cost units.")
         lines.append(f">>> \u2022 POSTGRESQL COST: {actual:.2f} cost units.")
-        filt = node.get("Filter")
         if filt:
             lines.append(f">>> • Filter Condition: {filt}")
         return '\n'.join(lines)
@@ -1303,12 +1463,8 @@ class QueryAnnotator:
             
             ordered_entries.append(entry)
         collect_ordered(qep[0]['Plan'])
-
-        annotated_report = "\n".join(ordered_entries)
-
         return {
             "query": query,
-            "step_by_step": step_summary,
-            "annotated_query": annotated_report,
+            "annotated_query": "\n".join(ordered_entries),
             "warnings": self.runtime_warnings
         }, qep, node_details_map

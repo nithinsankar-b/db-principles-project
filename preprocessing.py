@@ -84,8 +84,13 @@ class QueryPreprocessor:
             return False, "Not connected to database."
         try:
             cur = self.conn.cursor()
-            print("[DB] Executing real query to fetch data...")
-            cur.execute(query)
+            # Safety for large datasets like TPC-H: append LIMIT 100 if no LIMIT is present
+            q_lim = query
+            if "limit" not in query.lower():
+                q_lim += " LIMIT 100"
+            
+            print(f"[DB] Executing real query to fetch data (capped at 100 rows for safety)...")
+            cur.execute(q_lim)
             columns = [desc[0] for desc in cur.description]
             rows = cur.fetchall()
             cur.close()

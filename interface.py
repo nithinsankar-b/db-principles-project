@@ -313,6 +313,10 @@ class AppInterface(tk.Tk):
         self.report_text.tag_configure("math_pg",     font=FONT_B, foreground=AMBER)
         self.report_text.tag_configure("math_block",  font=FONT, foreground="#475569") # slate-grey for derivations
         self.report_text.tag_configure("highlight",   font=FONT_B, foreground="#be185d") # pink for table names
+        self.report_text.tag_configure("summary",     font=("Segoe UI", 11, "bold"),
+                                       foreground="#2563eb", spacing1=8, spacing3=4)
+        self.report_text.tag_configure("summary_item", font=FONT, foreground="#1e293b",
+                                       lmargin1=20, lmargin2=40, spacing1=2)
 
     # ── Tabular View ──────────────────────────────────────────────────────
     def _tab_tabular(self, nb):
@@ -450,6 +454,9 @@ class AppInterface(tk.Tk):
         t = self.report_text
         t.config(state="normal"); t.delete("1.0","end")
 
+        # ── Part 1: Expert Derivation ──────────────────────────────────────
+        # t.insert("end", "[ EXPERT DERIVATION ]\n", "summary")
+
         current_tag = "plain"
         for line in res.get("annotated_query","").split("\n"):
             stripped = line.strip()
@@ -478,9 +485,9 @@ class AppInterface(tk.Tk):
                 current_tag = "why"
                 t.insert("end", line + "\n", current_tag)
             elif "RESULT:" in stripped or "COST:" in stripped:
-                t.insert("end", line + "\n", "math_important" if any(k in stripped for k in ("Join Condition:", "Index Cond:", "Filter Condition:", "Hash Key:", "Grouping By:")) else ("math_res" if "RESULT:" in stripped else "math_pg"))
-            elif any(k in stripped for k in ("Join Condition:", "Index Cond:", "Filter Condition:", "Hash Key:", "Grouping By:", "Index Used:", "Matches sorted inputs")):
-                t.insert("end", line + "\n", "how")
+                # Colorize cost results
+                tag = "math_res" if "RESULT:" in stripped else "math_pg"
+                t.insert("end", line + "\n", tag)
             elif any(k in stripped for k in ("Formula:", "Computation:", "Input:", "Parameters:",
                                            "Memory Model", "System Check", "Join Complexity",
                                            "Phase CPU", "One-Pass", "HDD Spill", "Retention",
