@@ -70,7 +70,7 @@ class TestAnnotateQueryReturnType:
         result, qep, node_map = a.annotate_query("SELECT * FROM customer")
 
         assert isinstance(result, dict), "annotate_query must return a dict"
-        assert "step_by_step" in result
+        assert "annotated_query" in result
         assert "query" in result
 
     def test_qep_equals_plan(self, pre):
@@ -97,7 +97,7 @@ class TestSeqScanAnnotation:
         a, cur = _make_annotator(pre)
         cur.fetchone.return_value = [_seq_scan_plan()]
         result, _, _ = a.annotate_query("SELECT * FROM customer")
-        text = result["step_by_step"]
+        text = result["annotated_query"]
         # The annotation uses 'Full Table Scan' and 'sequential' rather than the
         # raw node-type string 'Seq Scan'
         assert ("Full Table Scan" in text) or ("sequential" in text.lower())
@@ -106,13 +106,13 @@ class TestSeqScanAnnotation:
         a, cur = _make_annotator(pre)
         cur.fetchone.return_value = [_seq_scan_plan(relation="orders")]
         result, _, _ = a.annotate_query("SELECT * FROM orders")
-        assert "orders" in result["step_by_step"]
+        assert "orders" in result["annotated_query"]
 
     def test_step_by_step_shows_formula(self, pre):
         a, cur = _make_annotator(pre)
         cur.fetchone.return_value = [_seq_scan_plan()]
         result, _, _ = a.annotate_query("SELECT * FROM customer")
-        assert "seq_page_cost" in result["step_by_step"]
+        assert "seq_page_cost" in result["annotated_query"]
 
     def test_node_map_populated_for_scan(self, pre):
         a, cur = _make_annotator(pre)
@@ -167,7 +167,7 @@ class TestHashJoinAnnotation:
         result, _, _ = a.annotate_query(
             "SELECT * FROM customer C, orders O WHERE C.c_custkey = O.o_custkey"
         )
-        assert "Hash Join" in result["step_by_step"]
+        assert "Hash Join" in result["annotated_query"]
 
     def test_node_map_has_multiple_entries(self, pre):
         a, cur = _make_annotator(pre)
