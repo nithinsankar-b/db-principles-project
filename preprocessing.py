@@ -142,6 +142,66 @@ class QueryPreprocessor:
             print(f"[DB] Error fetching pg_settings: {exc}")
             return {}
 
+    def get_column_correlation(self, table_name: str, column_name: str) -> float:
+        """Fetch the 'correlation' statistic for *column_name* in *table_name* 
+        from pg_stats. Returns 1.0 (perfect clustering) if not found, 
+        representing the default PK/serial behavior.
+        """
+        if not self.conn:
+            return 1.0
+        try:
+            cur = self.conn.cursor()
+            # Clean identifiers for the SQL query
+            clean_table = table_name.replace('"', "").split(".")[-1]
+            clean_column = column_name.replace('"', "").split(".")[-1]
+            
+            cur.execute(
+                f"SELECT correlation FROM pg_stats "
+                f"WHERE tablename = '{clean_table}' AND attname = '{clean_column}'"
+            )
+            res = cur.fetchone()
+            cur.close()
+            # Correlation can be None for very small tables or those not yet analyzed
+            return float(res[0]) if res and res[0] is not None else 1.0
+        except Exception as exc:
+            print(f"[DB] Error fetching correlation for {table_name}.{column_name}: {exc}")
+            return 1.0
+
+    def get_index_info(self, index_name: str) -> tuple[str, str]:
+        """Fetch index type (B-Tree, etc.) and column definition for *index_name*.
+        Returns (index_type, column_list_str) or ('B-Tree', 'unknown keys').
+        """
+        if not self.conn:
+            return "B-Tree", "unknown keys"
+        try:
+            cur = self.conn.cursor()
+            clean = index_name.replace('"', "").split(".")[-1]
+            # Fetch index definition from pg_indexes
+            cur.execute(
+                f"SELECT indexdef FROM pg_indexes WHERE indexname = '{clean}'"
+            )
+            res = cur.fetchone()
+            cur.close()
+            if res:
+                # Example indexdef: 'CREATE UNIQUE INDEX customer_pkey ON public.customer USING btree (c_custkey)'
+                idef = res[0]
+                # Extract type after USING
+                itype = "B-Tree"
+                if "USING btree" in idef.lower(): itype = "B-Tree"
+                elif "USING hash" in idef.lower(): itype = "Hash"
+                elif "USING gist" in idef.lower(): itype = "GiST"
+                elif "USING gin" in idef.lower(): itype = "GIN"
+                
+                # Extract columns between parentheses
+                import re
+                match = re.search(r"\((.*)\)$", idef)
+                icol = match.group(1) if match else "unknown keys"
+                return itype, icol
+            return "B-Tree", "unknown keys"
+        except Exception as exc:
+            print(f"[DB] Error fetching index info for {index_name}: {exc}")
+            return "B-Tree", "unknown keys"
+
     def get_table_stats(self, table_name: str) -> tuple[float, float]:
         """Return (reltuples, relpages) for *table_name* from pg_class.
 

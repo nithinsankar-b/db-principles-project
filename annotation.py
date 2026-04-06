@@ -23,6 +23,7 @@ JOIN_PLANNER_FLAGS = {
 SCAN_PLANNER_FLAGS = {
     'Seq Scan':        'enable_seqscan',
     'Index Scan':      'enable_indexscan',
+    'Index Only Scan': 'enable_indexonlyscan',
     'Bitmap Heap Scan':'enable_bitmapscan',
 }
 
@@ -61,6 +62,7 @@ class QueryAnnotator:
         self.math_explainer_map = {
             "Seq Scan": self._math_seqscan,
             "Index Scan": self._math_indexscan,
+            "Index Only Scan": self._math_indexscan,
             "Hash Join": self._math_hashjoin,
             "Nested Loop": self._math_nestedloop,
             "Merge Join": self._math_mergejoin,
@@ -90,11 +92,43 @@ class QueryAnnotator:
             "Bitmap Index Scan": self._math_bitmapscan,
             "BitmapAnd": self._math_bitmap_logic,
             "BitmapOr": self._math_bitmap_logic,
+            "Hash": self._math_hash,
         }
+
+    def _get_primary_child(self, node):
+        """Identifies the main processing child of a node, filtering out auxiliary SubPlans."""
+        plans = node.get("Plans", [])
+        if not plans: return {}
+        if len(plans) == 1: return plans[0]
+        # Filter for the specific 'Outer' or 'Inner' relationships or simply non-subplans
+        main_candidates = [p for p in plans if p.get("Parent Relationship") != "SubPlan" and "Subplan Name" not in p]
+        if not main_candidates: return plans[0]
+        # Among valid candidates, pick the one that contributes most to cost (main execution subtree)
+        return max(main_candidates, key=lambda p: p.get("Total Cost", 0))
+
+    def _get_join_children(self, node):
+        """Identifies Outer and Inner children for Join nodes by checking Parent Relationship."""
+        plans = node.get("Plans", [])
+        outer = {}; inner = {}
+        for p in plans:
+            rel = p.get("Parent Relationship", "").lower()
+            if "outer" in rel: outer = p
+            elif "inner" in rel: inner = p
+        # Fallback to standard index if relationship labels are missing
+        if not outer and len(plans) > 0: outer = plans[0]
+        if not inner and len(plans) > 1: inner = plans[1]
+        return outer, inner
 
     # --------------------------------------------------------------------------
     # 1. CORE PLANNER UTILITIES
     # --------------------------------------------------------------------------
+
+    def _fmt_cost(self, cost):
+        """Format cost for display, detecting the 1e10 penalty added by Postgres for disabled-but-forced paths."""
+        if cost > 1e9:
+            return f"{cost - 1e10:.2f} (+10B Forced Penalty)"
+        return f"{cost:.2f}"
+
 
     def _build_base_disable_flags(self):
         disable_flags = []
@@ -145,12 +179,29 @@ class QueryAnnotator:
         if node.get("Relation Name"): lines.append(f"Relation: {node.get('Relation Name')}")
         lines.append(f"Cost: {node.get('Total Cost', 0):.2f} | Rows: {node.get('Plan Rows', 0)}")
         
+        # Format HOW section for UI
+        how_lines = step_desc.strip().split('\n')
+        # User requested: No bullet on the first line of HOW
+        how_formatted = '\n   '.join(how_lines)
+        
         lines.append("\n[MATHEMATICAL DERIVATION]")
-        lines.append(step_desc)
+        lines.append(f"   {how_formatted}")
         
         if aqp_desc:
+            # Format WHY section for UI - first line is brown (no >>>), others are grey
+            why_lines = aqp_desc.strip().split('\n')
+            if why_lines:
+                # User requested: No arrow on first line of WHY
+                if why_lines[0].startswith('\u2794 '):
+                    why_lines[0] = why_lines[0][2:]
+                elif why_lines[0].startswith('➜ '):
+                    why_lines[0] = why_lines[0][2:]
+                elif why_lines[0].startswith('>>> '):
+                    why_lines[0] = why_lines[0][4:]
+            why_formatted = '\n   '.join(why_lines)
+            
             lines.append("\n[PLAN SELECTION RATIONALE]")
-            lines.append(aqp_desc)
+            lines.append(f"   {why_formatted}")
         return "\n".join(lines)
 
     # --------------------------------------------------------------------------
@@ -163,74 +214,113 @@ class QueryAnnotator:
         t_r = max(0.0, t_r)  # pg stores -1 for unanalyzed tables
         b_r = max(0.0, b_r)
         lines = []
-        lines.append(f"Course Formula: (B(R) * seq_page_cost) + (T(R) * cpu_tuple_cost)")
-        lines.append(f"Input: B(R)={b_r} blocks, T(R)={t_r} tuples")
-        lines.append(f"Parameters: seq_page_cost={self.seq_page_cost}, cpu_tuple_cost={self.cpu_tuple_cost}")
 
         io_base = b_r * self.seq_page_cost
         cpu_base = t_r * self.cpu_tuple_cost
-        cost = io_base + cpu_base
-        filter_parts = f"{b_r:.0f}×{self.seq_page_cost} + {t_r:.0f}×{self.cpu_tuple_cost}"
-        if node.get("Filter"):
-            filter_complexity = len(node["Filter"].split('AND'))
-            filter_cost = t_r * filter_complexity * self.cpu_operator_cost
-            lines.append(f"Filter Penalty: {filter_complexity} clause(s) × T(R) × cpu_operator_cost = {filter_cost:.2f}")
-            cost += filter_cost
-            filter_parts += f" + {filter_cost:.2f}"
-
-        lines.append(f"Computation: {filter_parts} = {cost:.2f}")
-        pg_cost = node.get("Total Cost", cost)
-        lines.append(f"Formula Result: {cost:.2f} cost units.")
-        if abs(pg_cost - cost) / max(1.0, pg_cost) > 0.05:
-            lines.append(
-                f"Note: PostgreSQL reports {pg_cost:.2f} (our formula: {cost:.2f}). "
-                f"Discrepancy arises because the planner uses pg_class statistics cached "
-                f"from the last ANALYZE (relpages/reltuples may differ from live table size) "
-                f"and may include additional per-tuple join condition costs."
-            )
-        lines.append(f"PostgreSQL Cost: {pg_cost:.2f} cost units.")
+        computed = io_base + cpu_base
+        
+        lines.append(f"Formula: (B(R) \u00d7 seq_page_cost) + (T(R) \u00d7 cpu_tuple_cost)")
+        lines.append(f"Input: B(R)={b_r:.0f} blocks, T(R)={t_r:.0f} tuples")
+        lines.append(f"Parameters: seq_page_cost={self.seq_page_cost}, cpu_tuple_cost={self.cpu_tuple_cost}")
+        lines.append(f"Computation: {b_r:.0f} \u00d7 {self.seq_page_cost} + {t_r:.0f} \u00d7 {self.cpu_tuple_cost} = {computed:.2f}")
+        pg_cost = node.get("Total Cost", computed)
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {pg_cost:.2f} cost units.")
+        filt = node.get("Filter")
+        if filt:
+            lines.append(f"   Filter Condition: {filt}")
+        lines.append(f"   Performs a physical 'Full Table Scan' on '{rel}'.")
+        lines.append(f"   PostgreSQL reads the entire heap file from disc sequentially.")
         return lines
 
     def _math_indexscan(self, node):
-        """Derives the cost of an Index Scan using a simplified Mackert-Lohman model."""
+        """Derives the cost of an Index Scan / Index Only Scan using a multi-component I/O model 
+        based on the Mackert & Lohman urn-approximation.
+        """
         idx = node.get("Index Name", "B-Tree Index")
         rel = node.get("Relation Name")
+        ntype = node.get("Node Type", "Index Scan")
         t_r, b_r = self.preprocessor.get_table_stats(rel)
-        t_r = max(0.0, t_r); b_r = max(0.0, b_r)
+        t_r = max(1.0, t_r); b_r = max(1.0, b_r)
         rows = node.get("Plan Rows", 0)
         total = node.get("Total Cost", 0)
-        selectivity = rows / max(1, t_r)
+        
+        # 1. CPU COST (Qualifying tuples * sum of overheads)
         cpu_cost = rows * (self.cpu_index_tuple_cost + self.cpu_tuple_cost)
-        io_cost = max(0.0, total - cpu_cost)
-        computed = cpu_cost + io_cost
+        
+        # 2. INDEX I/O (B-Tree traversal + Leaf page scan)
+        height = max(1.0, math.ceil(math.log(t_r, 100))) if t_r > 1 else 1.0
+        leaf_pages = math.ceil(rows / 100.0) 
+        # Caching factor: 0.1 for root/internal, 0.25 for leaves
+        index_io = (height * 0.1 + leaf_pages * 0.25) * self.random_page_cost
+        
+        # 3. HEAP I/O (Mackert & Lohman Power-Urn Model)
+        if "Only" in ntype:
+            heap_io = 0.0
+            eff_pages = 0.0
+            urn_prob = 0.0
+            corr_label = "N/A (Visibility Map)"
+        else:
+            # Extract column and correlation factor
+            cond = node.get("Index Cond", "")
+            match = re.search(r'\(([^<>=!\s]+)', cond)
+            col = match.group(1) if match else ""
+            corr = abs(self.preprocessor.get_column_correlation(rel, col))
+            # Clustering Power: 1.0 = clustered, higher = random
+            power = 1.0 / max(0.01, corr)
+            selectivity = max(1.0/t_r, rows / t_r)
+            
+            # Urn model approximation: 1 - (1 - Sel)^Power
+            urn_prob = (1 - (1 - selectivity)**power)
+            eff_pages = b_r * urn_prob
+            heap_io = eff_pages * self.random_page_cost
+            corr_label = f"{corr:.2f}"
+        
+        computed = cpu_cost + index_io + heap_io
+        
         lines = []
-        lines.append(f"Formula: (rows × cpu_index_tuple_cost) + (rows × cpu_tuple_cost) + I/O")
-        lines.append(f"Input: selectivity={selectivity*100:.4f}%, rows={rows}, T(R)={t_r}, B(R)={b_r} blocks")
-        lines.append(f"Parameters: cpu_index_tuple_cost={self.cpu_index_tuple_cost}, "
-                     f"cpu_tuple_cost={self.cpu_tuple_cost}, random_page_cost={self.random_page_cost}")
-        lines.append(f"I/O Model: Mackert & Lohman random heap access via index '{idx}'")
-        lines.append(f"CPU Cost: {rows} × ({self.cpu_index_tuple_cost} + {self.cpu_tuple_cost}) = {cpu_cost:.2f}")
-        lines.append(f"I/O Cost (random page fetches): {io_cost:.2f}")
-        lines.append(f"Computation: {cpu_cost:.2f} (CPU) + {io_cost:.2f} (I/O) = {computed:.2f}")
-        lines.append(f"Formula Result: {computed:.2f} cost units.")
-        lines.append(f"PostgreSQL Cost: {total:.2f} cost units.")
+        lines.append(f"Formula: Index_IO ({index_io:.2f}) + Heap_IO ({heap_io:.2f}) + CPU ({cpu_cost:.2f})")
+        lines.append(f"Input: rows={rows}, T(R)={t_r:.0f} Tuples, Correlation={corr_label}")
+        lines.append(f"Parameters: random_page_cost={self.random_page_cost}, cpu_tuple_cost={self.cpu_tuple_cost}, cpu_index_tuple_cost={self.cpu_index_tuple_cost}")
+        if "Only" in ntype:
+            lines.append("I/O Model: Index Only Scan. Visibility Map marks tuples as all-visible.")
+        else:
+            lines.append("I/O Model: Mackert & Lohman Urn (Physical Page Distribution Model)")
+            lines.append(f"   \u2022 Selectivity: {selectivity:.6f} (\u1d4a/\u1d4b)")
+            lines.append(f"   \u2022 Page Hit Probability: {urn_prob:.4f} [1 - (1-\u1d4a/\u1d4b)\u1d4f]")
+            lines.append(f"   \u2022 Effective Page Count: {eff_pages:.2f} (Total Blocks: {b_r:.0f})")
+        
+        lines.append(f"B-Tree: Height \u2248 {height:.0f}, Leaf Pages \u2248 {leaf_pages:.0f}")
+        lines.append(f"Computation: ([{height} \u00d7 0.1 + {leaf_pages} \u00d7 0.25] \u00d7 {self.random_page_cost}) + ({eff_pages:.2f} \u00d7 {self.random_page_cost}) + {cpu_cost:.2f} \u2248 {computed:.2f}")
+        lines.append(f"POSTGRESQL COST: {self._fmt_cost(total)} cost units.")
+        lines.append("Note: PostgreSQL cost may differ due to the Mackert & Lohman model, caching effects, and correlation between index and heap layout.")
+        cond = node.get("Index Cond", "No filter")
+        filt = node.get("Filter")
+        if "Only" in ntype:
+            lines.append(f"Retrieves data directly from the '{idx}' tree.")
+            lines.append(f"Avoids heap lookups using Visibility Map (Search: {cond}).")
+        else:
+            lines.append(f"Performs index-driven retrieval from '{rel}' using '{idx}'.")
+            lines.append(f"B-Tree lookup condition: {cond}")
+        
+        if filt:
+            lines.append(f"Additional Post-Scan Filter: {filt}")
         return lines
 
     def _math_hashjoin(self, node):
-        plans      = node.get("Plans", [{}, {}])
-        outer      = plans[0] if len(plans) > 0 else {}
-        inner      = plans[1] if len(plans) > 1 else {}
-        outer_rows = outer.get("Plan Rows", 0)
-        inner_rows = inner.get("Plan Rows", 0)
+        outer, inner = self._get_join_children(node)
         outer_cost = outer.get("Total Cost", 0)
         inner_cost = inner.get("Total Cost", 0)
+        outer_rows = outer.get("Plan Rows", 0)
+        inner_rows = inner.get("Plan Rows", 0)
         inner_width= inner.get("Plan Width", 0)
         total      = node.get("Total Cost", 0)
+        
         hash_mem   = (inner_rows * (inner_width + 32)) / 1024
         cpu_build  = inner_rows * self.cpu_operator_cost
         cpu_probe  = outer_rows * self.cpu_operator_cost
         lines = []
-        lines.append(f"Formula: Cost(Outer) + Cost(Inner) + Build‑CPU + Probe‑CPU")
+        lines.append(f"Formula: Cost(Outer) + Cost(Inner) + Build\u2011CPU + Probe\u2011CPU")
         lines.append(f"Input: T(Outer)={outer_rows}, Cost(Outer)={outer_cost:.2f}, "
                      f"T(Inner)={inner_rows}, Cost(Inner)={inner_cost:.2f}")
         lines.append(f"Parameters: cpu_operator_cost={self.cpu_operator_cost}, work_mem={self.work_mem} KB")
@@ -240,6 +330,7 @@ class QueryAnnotator:
             batches = math.ceil(hash_mem / self.work_mem)
             lines.append(f"Grace Hash Join: Insufficient memory. Data split into {batches} batches.")
             lines.append(f"I/O Formula: 3 \u00d7 (B(Outer) + B(Inner)) applied due to multi-pass join.")
+            lines.append(f"Parameters: seq_page_cost=1.0")
         else:
             lines.append("One-Pass Join: Entire hash table fits in memory. Optimized probe execution.")
         lines.append(f"Build Phase CPU: T(Inner) \u00d7 cpu_operator_cost = {inner_rows} \u00d7 {self.cpu_operator_cost} = {cpu_build:.2f}")
@@ -247,201 +338,455 @@ class QueryAnnotator:
         lines.append(f"Join Complexity: O(T(Outer) + T(Inner))")
         computed_hj = outer_cost + inner_cost + cpu_build + cpu_probe
         lines.append(f"Computation: {outer_cost:.2f} + {inner_cost:.2f} + {cpu_build:.2f} + {cpu_probe:.2f} = {computed_hj:.2f}")
-        lines.append(f"Formula Result: {computed_hj:.2f} cost units.")
-        lines.append(f"PostgreSQL Cost: {total:.2f} cost units.")
+        lines.append(f"FORMULA RESULT: {computed_hj:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {self._fmt_cost(total)} cost units.")
+        j_meta = self._get_join_meta(node)
+        lines.append(f"Join Condition: {j_meta}")
+        lines.append("Implements the Hash Join algorithm. Builds an in-memory Hash Table of the inner relation, then probes with the outer relation.")
         return lines
 
     def _math_nestedloop(self, node):
-        plans      = node.get("Plans", [{}, {}])
-        outer      = plans[0] if len(plans) > 0 else {}
-        inner      = plans[1] if len(plans) > 1 else {}
+        outer, inner = self._get_join_children(node)
         outer_rows = outer.get("Plan Rows", 0)
         inner_rows = inner.get("Plan Rows", 0)
         outer_cost = outer.get("Total Cost", 0)
         inner_cost = inner.get("Total Cost", 0)
         total      = node.get("Total Cost", 0)
-        computed   = outer_cost + outer_rows * inner_cost
+        
+        # Nested Loop modeling: Each outer tuple triggers a full inner relation lookup (often an index scan).
+        computed = outer_cost + (outer_rows * inner_cost)
+        
         lines = []
-        lines.append(f"Formula: Cost(Outer) + [T(Outer) \u00d7 Cost(Inner)]")
+        lines.append("Formula: Cost = Cost(Outer) + T(Outer) \u00d7 (Full Inner Scan cost per lookup)")
         lines.append(f"Input: T(Outer)={outer_rows}, Cost(Outer)={outer_cost:.2f}, "
-                     f"T(Inner)={inner_rows}, Cost(Inner)={inner_cost:.2f}")
-        lines.append(f"Inner relationship is scanned {outer_rows} times.")
-        lines.append(f"Computation: {outer_cost:.2f} + [{outer_rows} × {inner_cost:.2f}] = {computed:.2f}")
-        lines.append(f"Algorithm Complexity: O(N × M) — proportional to the Cartesian product size.")
-        lines.append(f"Formula Result: {computed:.2f} cost units.")
-        lines.append(f"PostgreSQL Cost: {total:.2f} cost units.")
+                     f"Cost(Inner Lookup)={inner_cost:.2f}")
+        lines.append(f"Mechanism: Each outer tuple performs a full {inner.get('Node Type', 'index lookup')}.")
+        lines.append(f"Computation: {outer_cost:.2f} + [{outer_rows} \u00d7 {inner_cost:.2f}] = {computed:.2f}")
+        lines.append(f"Algorithm Complexity: O(N \u00d7 log M) if index-backed; else O(N \u00d7 M).")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {self._fmt_cost(total)} cost units.")
+        j_meta = self._get_join_meta(node)
+        lines.append(f"Join Condition: {j_meta}")
         return lines
 
     def _math_mergejoin(self, node):
-        plans      = node.get("Plans", [{}, {}])
-        outer      = plans[0] if len(plans) > 0 else {}
-        inner      = plans[1] if len(plans) > 1 else {}
-        outer_rows = outer.get("Plan Rows", 0)
-        inner_rows = inner.get("Plan Rows", 0)
+        outer, inner = self._get_join_children(node)
         outer_cost = outer.get("Total Cost", 0)
         inner_cost = inner.get("Total Cost", 0)
+        outer_rows = outer.get("Plan Rows", 0)
+        inner_rows = inner.get("Plan Rows", 0)
         total      = node.get("Total Cost", 0)
         cpu_merge  = (outer_rows + inner_rows) * self.cpu_operator_cost
         lines = []
-        lines.append(f"Formula: Cost(Outer) + Cost(Inner) + (T(Outer) + T(Inner)) \u00d7 cpu_operator_cost")
+        lines.append(f"Formula: Cost(Outer) + Cost(Inner) + (T(Outer) + T(Inner)) \u00d7 cpu_operator_cost + Sort(Outer) + Sort(Inner)")
         lines.append(f"Input: T(Outer)={outer_rows}, Cost(Outer)={outer_cost:.2f}, "
                      f"T(Inner)={inner_rows}, Cost(Inner)={inner_cost:.2f}")
         lines.append(f"Parameters: cpu_operator_cost={self.cpu_operator_cost}")
         lines.append(f"Prerequisite: Both inputs sorted on join key (O(N log N) sort if not pre-sorted).")
-        lines.append(f"Merge CPU: ({outer_rows} + {inner_rows}) × {self.cpu_operator_cost} = {cpu_merge:.2f}")
-        lines.append(f"Algorithm Complexity: O(N + M) after sorting — linear merge pass.")
+        lines.append(f"Merge CPU: ({outer_rows} + {inner_rows}) \u00d7 {self.cpu_operator_cost} = {cpu_merge:.2f}")
+        lines.append(f"Algorithm Complexity: O(N + M) after sorting \u2014 linear merge pass.")
         computed = outer_cost + inner_cost + cpu_merge
         lines.append(f"Computation: {outer_cost:.2f} + {inner_cost:.2f} + {cpu_merge:.2f} = {computed:.2f}")
-        lines.append(f"Formula Result: {computed:.2f} cost units.")
-        lines.append(f"PostgreSQL Cost: {total:.2f} cost units.")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {self._fmt_cost(total)} cost units.")
+        
+        j_meta = self._get_join_meta(node)
+        lines.append(f"Join Condition: {j_meta}")
+        keys = ", ".join(node.get("Merge Clauses", [])) if "Merge Clauses" in node else "keys"
+        lines.append(f"Matches sorted inputs in single linear pass (Keys: {keys}).")
+        return lines
+
+    def _math_hash(self, node):
+        child = self._get_primary_child(node)
+        child_cost = child.get("Total Cost", 0)
+        rows = node.get("Plan Rows", 0)
+        total = node.get("Total Cost", 0)
+        
+        # Hash creation overhead
+        hash_cpu = rows * self.cpu_operator_cost
+        computed = child_cost + hash_cpu
+        
+        lines = []
+        lines.append(f"Formula: Child_Cost ({child_cost:.2f}) + (rows \u00d7 cpu_operator_cost)")
+        lines.append(f"Parameters: cpu_operator_cost={self.cpu_operator_cost}")
+        lines.append(f"Mechanism: Collects child output into an in-memory hash table.")
+        lines.append(f"Computation: {child_cost:.2f} + ({rows} \u00d7 {self.cpu_operator_cost}) = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
+        h_key = node.get("Hash Key") or "Inferred from parent Hash Join"
+        lines.append(f"Hash Key: {h_key}")
+        lines.append("Constructs a hash table using data from the child stream for use by a parent Hash Join.")
         return lines
 
     def _math_materialize(self, node):
-        lines = []
-        child = node.get("Plans", [{}])[0]
-        rows = child.get("Plan Rows", 0)
-        width = child.get("Plan Width", 0)
+        child = self._get_primary_child(node)
+        child_cost = child.get("Total Cost", 0)
+        rows = node.get("Plan Rows", 0)
+        width = node.get("Plan Width", 0)
+        total = node.get("Total Cost", 0)
         
         nbytes = rows * (width + 24) # Header overhead
-        lines.append(f"Materialization Logic: Buffers {rows} tuples ({nbytes/1024:.2f} KB).")
-        lines.append(f"Formula: 2 * cpu_operator_cost ({self.cpu_operator_cost}) per tuple overhead.")
+        size_kb = nbytes / 1024
+        # Materialization overhead (writing to buffer)
+        materialize_cpu = rows * 0.001
+        computed = child_cost + materialize_cpu
         
-        if nbytes / 1024 > self.work_mem:
+        lines = []
+        lines.append(f"Formula: Child_Cost ({child_cost:.2f}) + materialize_cpu")
+        lines.append(f"Input: Buffers {rows} tuples ({size_kb:.2f} KB).")
+        lines.append(f"Parameters: materialize_cpu_per_row=0.001")
+        
+        if size_kb > self.work_mem:
             lines.append(f"HDD Spill: Materialization exceeds work_mem. seq_page_cost incurred for disk write.")
+            lines.append(f"Parameters: disk_write_cost=0.005, seq_page_cost=1.0")
+            overhead = (rows * 0.005) 
+            computed += overhead
         else:
+            overhead = 0.0
             lines.append("Retention: Entire block set resides in WorkMemory.")
+            
+        lines.append(f"Computation: {child_cost:.2f} + {materialize_cpu:.2f} + {overhead:.2f} = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
+        lines.append("Buffers sub-plan results in memory for efficient reuse by parent operators.")
         return lines
 
     def _math_sort(self, node):
-        lines = []
+        child = self._get_primary_child(node)
+        child_cost = child.get("Total Cost", 0)
         rows = node.get("Plan Rows", 0)
         width = node.get("Plan Width", 0)
         size_kb = (rows * width) / 1024
+        total = node.get("Total Cost", 0)
         
-        lines.append(f"Sorting Strategy: Plan Row Count = {rows}.")
-        lines.append(f"Theoretical Complexity: O(N log N) comparison operations.")
+        # CPU sort overhead (comparison cost)
+        sort_cpu = rows * 0.01 * math.log2(max(1, rows))
+        computed = child_cost + sort_cpu
+        
+        lines = []
+        lines.append(f"Formula: Child_Cost ({child_cost:.2f}) + (rows \u00d7 comparison_cost \u00d7 log2(rows))")
+        lines.append(f"Input: Plan Row Count = {rows}.")
+        lines.append(f"Parameters: comparison_cost=0.01, work_mem={self.work_mem} KB")
         
         if size_kb > self.work_mem:
             passes = math.ceil(math.log(size_kb / self.work_mem, 2)) if size_kb > 0 else 1
             lines.append(f"External Merge Sort: Dataset ({size_kb:.2f} KB) exceeds work_mem.")
-            lines.append(f"Algorithm: {passes} merge passes required to finish sort on disk.")
+            lines.append(f"Disk I/O: Additional cost incurred for {passes} merge passes.")
+            spill_cost = (rows * 2 * 0.01)
+            computed += spill_cost
         else:
+            spill_cost = 0.0
             lines.append(f"In-Memory Sort: Dataset ({size_kb:.2f} KB) fits in system work_mem.")
+        
+        lines.append(f"Computation: {child_cost:.2f} + {sort_cpu:.2f} + {spill_cost:.2f} = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
+        keys = ", ".join(node.get("Sort Key", []))
+        lines.append(f"Sorts tuples on keys: {keys}.")
+        lines.append(f"Utilizes {node.get('Sort Method', 'Quicksort')} algorithm.")
         return lines
 
     def _math_aggregate(self, node):
-        lines = []
+        child = self._get_primary_child(node)
+        child_cost = child.get("Total Cost", 0)
         strategy = node.get("Strategy", "Plain")
-        lines.append(f"Aggregation Strategy: {strategy}")
+        rows = node.get("Plan Rows", 0)
+        total = node.get("Total Cost", 0)
         
-        if strategy == "Hashed":
-            lines.append(f"Academic Model: cpu_operator_cost ({self.cpu_operator_cost}) * group_keys for hashing hash computations.")
-        elif strategy == "Sorted":
-            lines.append(f"Linear pass over sorted stream. Minimal memory overhead.")
+        lines = []
+        if strategy in ("Hashed", "Sorted"):
+            formula = f"Child_Cost ({child_cost:.2f}) + (rows \u00d7 cpu_operator_cost)"
+            cpu = rows * self.cpu_operator_cost
+            computed = child_cost + cpu
+            lines.append(f"Formula: {formula}")
+            lines.append(f"Input: Strategy={strategy}, Row Count={rows}")
+            lines.append(f"Parameters: cpu_operator_cost={self.cpu_operator_cost}")
+            lines.append(f"Computation: {child_cost:.2f} + ({rows} \u00d7 {self.cpu_operator_cost}) = {computed:.2f}")
+            lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+            lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
+            g_keys = ", ".join(node.get("Group Key", []))
+            if g_keys:
+                lines.append(f"Grouping By: {g_keys}")
         else:
-            lines.append(f"Single scalar result calculation.")
+            # Plain aggregate (usually 1 row)
+            cpu = max(1, rows) * self.cpu_operator_cost
+            computed = child_cost + cpu
+            lines.append(f"Formula: Child_Cost ({child_cost:.2f}) + scalar processing overhead")
+            lines.append(f"Input: Strategy={strategy}, Row Count={rows}")
+            lines.append(f"Parameters: cpu_operator_cost={self.cpu_operator_cost}")
+            lines.append(f"Computation: {child_cost:.2f} + {cpu:.2f} = {computed:.2f}")
+            lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+            lines.append(f"POSTGRESQL COST: {self._fmt_cost(total)} cost units.")
+        
+        g_keys = ", ".join(node.get("Group Key", []))
+        if g_keys:
+            lines.append(f"Grouping By: {g_keys}")
+            
+        lines.append(f"Performs {strategy} aggregation to group tuples and calculate results.")
         return lines
 
     def _math_append(self, node):
+        plans = node.get("Plans", [])
+        # Filter for non-subplan components
+        main_plans = [p for p in plans if p.get("Parent Relationship") != "SubPlan" and "Subplan Name" not in p]
+        child_sum = sum(p.get("Total Cost", 0) for p in main_plans)
+        rows = node.get("Plan Rows", 0)
+        total = node.get("Total Cost", 0)
+        overhead = rows * 0.001 # Minimal tuple-handoff overhead
+        computed = child_sum + overhead
+        
         lines = []
-        lines.append(f"Append Formula: Min(Startup_Children) + Sum(Run_Children) + [T(All) * 0.5 * cpu_tuple_cost]")
-        lines.append(f"Combines data from {len(node.get('Plans', []))} child streams.")
+        lines.append(f"Formula: Sum(Child_Costs) + Union_Overhead")
+        lines.append(f"Input: {len(main_plans)} active child streams, Total_Input_Rows={rows}")
+        lines.append(f"Parameters: union_overhead_per_row=0.001")
+        lines.append(f"Computation: {child_sum:.2f} + ({rows} \u00d7 0.001) = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
+        lines.append("Unions results from multiple sub-plans into a single output stream.")
         return lines
 
     def _math_mergeappend(self, node):
+        plans = node.get("Plans", [])
+        main_plans = [p for p in plans if p.get("Parent Relationship") != "SubPlan" and "Subplan Name" not in p]
+        child_sum = sum(p.get("Total Cost", 0) for p in main_plans)
+        rows = node.get("Plan Rows", 0)
+        total = node.get("Total Cost", 0)
+        n = len(main_plans)
+        # Heap cost for merging
+        heap_cpu = rows * 0.005 * math.log2(max(1, n))
+        computed = child_sum + heap_cpu
+        
         lines = []
-        n = len(node.get("Plans", []))
-        lines.append(f"Heap Cost: comparison_cost * {n} * log2({n}) per tuple.")
-        lines.append(f"Maintains ordering across {n} already sorted child streams.")
+        lines.append(f"Formula: Sum(Child_Costs) + Heap_Merge_CPU")
+        lines.append(f"Input: Maintains order across {n} sorted child streams.")
+        lines.append(f"Parameters: merge_heap_per_row=0.005")
+        lines.append(f"Computation: {child_sum:.2f} + {heap_cpu:.2f} = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
+        keys = ", ".join(node.get("Sort Key", []))
+        lines.append(f"Combines sorted sub-plans while preserving sort order on: {keys}.")
         return lines
 
     def _math_gather(self, node):
-        lines = []
+        child = self._get_primary_child(node)
+        child_cost = child.get("Total Cost", 0)
         workers = node.get("Workers Planned", 1)
-        lines.append(f"Parallel Execution: parallel_setup_cost ({self.parallel_setup_cost}) + workers_cost.")
-        lines.append(f"Worker Configuration: {workers} nodes reporting to single collector.")
-        lines.append(f"Transfer Penalty: parallel_tuple_cost ({self.parallel_tuple_cost}) per row transferred.")
+        rows = node.get("Plan Rows", 0)
+        total = node.get("Total Cost", 0)
+        
+        added_cost = self.parallel_setup_cost + (rows * self.parallel_tuple_cost)
+        computed = child_cost + added_cost
+        
+        lines = []
+        lines.append(f"Formula: Child_Cost ({child_cost:.2f}) + setup_cost + (rows \u00d7 parallel_tuple_cost)")
+        lines.append(f"Input: {workers} nodes reporting to single collector, Rows={rows}")
+        lines.append(f"Parameters: setup_cost={self.parallel_setup_cost}, parallel_tuple_cost={self.parallel_tuple_cost}")
+        lines.append(f"Computation: {child_cost:.2f} + {self.parallel_setup_cost} + ({rows} \u00d7 {self.parallel_tuple_cost}) = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
+        lines.append("Parallel collector: Launches background workers to execute sub-plan in parallel.")
         return lines
 
     def _math_gathermerge(self, node):
+        child = self._get_primary_child(node)
+        child_cost = child.get("Total Cost", 0)
+        workers = node.get("Workers Planned", 1)
+        rows = node.get("Plan Rows", 0)
+        total = node.get("Total Cost", 0)
+        
+        # Gather Merge includes a heap to merge sorted streams
+        heap_factor = 0.005
+        heap_overhead = (rows * heap_factor) 
+        tuple_overhead = rows * self.parallel_tuple_cost
+        added_cost = self.parallel_setup_cost + tuple_overhead + heap_overhead
+        computed = child_cost + added_cost
+        
         lines = []
-        lines.append(f"Heap Management: Heap built for {node.get('Workers Planned', 1) + 1} streams.")
-        lines.append(f"Formula: comparison_cost * N * log(N) + worker_tuple_transfer_cost.")
+        lines.append(f"Formula: Child_Cost ({child_cost:.2f}) + setup_cost + heap_merge + (rows \u00d7 parallel_tuple_cost)")
+        lines.append(f"Input: Merges {workers + 1} sorted streams into one, Rows={rows}")
+        lines.append(f"Parameters: setup_cost={self.parallel_setup_cost}, parallel_tuple_cost={self.parallel_tuple_cost}, heap_merge_factor={heap_factor}")
+        lines.append(f"Computation: {child_cost:.2f} + {self.parallel_setup_cost} + ({rows} \u00d7 {heap_factor}) + ({rows} \u00d7 {self.parallel_tuple_cost}) = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
+        keys = ", ".join(node.get("Sort Key", []))
+        lines.append(f"Combines parallel worker streams while preserving sorted order on: {keys}.")
         return lines
 
     def _math_limit(self, node):
-        lines = []
-        child = node.get("Plans", [{}])[0]
-        child_rows = child.get("Plan Rows", 1)
-        limit_rows = node.get("Plan Rows", child_rows)
+        child = self._get_primary_child(node)
+        child_rows = max(1, child.get("Plan Rows", 1))
+        child_total = child.get("Total Cost", 0)
+        child_start = child.get("Startup Cost", 0)
+        limit_rows = node.get("Plan Rows", 0)
+        total = node.get("Total Cost", 0)
         
-        ratio = limit_rows / max(1, child_rows)
-        lines.append(f"Limit Scale Factor: {ratio*100:.2f}% of child rows processed.")
-        lines.append(f"Cost Adjustment: Startup(Child) + [Ratio * (Total - Startup)(Child)]")
+        # Limit cost is a linear interpolation of child's total cost
+        ratio = limit_rows / child_rows
+        # Limit rows can sometimes exceed child rows in parallel plans due to gather logic
+        ratio = min(1.0, ratio) 
+        
+        computed = child_start + (ratio * (child_total - child_start))
+        
+        lines = []
+        lines.append(f"Limit Scale Factor: {ratio*100:.4f}% of child rows processed.")
+        lines.append(f"Formula: Startup(Child) + [Ratio \u00d7 (Total - Startup)(Child)]")
+        # Use more precision for ratio to align with computation
+        lines.append(f"Computation: {child_start:.2f} + ({ratio:.6f} \u00d7 {child_total - child_start:.2f}) = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
+        lines.append("Truncates the result set once the specific row count is reached.")
         return lines
 
     def _math_ctescan(self, node):
         lines = []
+        rows = node.get("Plan Rows", 0)
+        total = node.get("Total Cost", 0)
+        computed = rows * 2 * self.cpu_tuple_cost
         lines.append(f"CTE Logic: Reads from ephemeral 'WorkTable'.")
-        lines.append(f"Standard Cost: 2 * cpu_tuple_cost ({self.cpu_tuple_cost}) per row.")
+        lines.append(f"Formula: rows \u00d7 (2 \u00d7 cpu_tuple_cost)")
+        lines.append(f"Computation: {rows} \u00d7 {2 * self.cpu_tuple_cost} = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
         return lines
 
     def _math_samplescan(self, node):
         lines = []
         method = node.get("Sampling Method", "Unknown")
+        rows = node.get("Plan Rows", 0)
+        total = node.get("Total Cost", 0)
+        
+        # Sampling usually involves a full scan or block-level sampling
+        # We model it as a row-level CPU cost for the sample selection
+        computed = rows * self.cpu_tuple_cost
+        
         lines.append(f"Sampling Technique: {method.capitalize()}")
-        if method == "bernoulli":
-            lines.append("Model: Entire relation is scanned; probability filter applied to each block.")
-        else:
-            lines.append("Model: Subset of blocks randomly selected for physical I/O.")
+        lines.append(f"Formula: rows \u00d7 cpu_tuple_cost")
+        lines.append(f"Computation: {rows} \u00d7 {self.cpu_tuple_cost} = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
         return lines
 
     def _math_tidscan(self, node):
         lines = []
-        lines.append("Formula: random_page_cost ({self.random_page_cost}) + cpu_tuple_cost per Tuple Identifier.")
-        lines.append("Mechanism: Direct retrieval via physical page and offset pointers.")
+        rows = node.get("Plan Rows", 0)
+        total = node.get("Total Cost", 0)
+        computed = rows * (self.random_page_cost + self.cpu_tuple_cost)
+        lines.append(f"Formula: rows \u00d7 (random_page_cost + cpu_tuple_cost)")
+        lines.append(f"Mechanism: Direct retrieval via physical page and offset pointers.")
+        lines.append(f"Computation: {rows} \u00d7 ({self.random_page_cost} + {self.cpu_tuple_cost}) = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
         return lines
 
     def _math_valuesscan(self, node):
         lines = []
-        lines.append("Formula: (cpu_tuple_cost + cpu_operator_cost) per inline constant row.")
+        rows = node.get("Plan Rows", 0)
+        total = node.get("Total Cost", 0)
+        computed = rows * (self.cpu_tuple_cost + self.cpu_operator_cost)
+        lines.append("Formula: rows \u00d7 (cpu_tuple_cost + cpu_operator_cost)")
+        lines.append(f"Computation: {rows} \u00d7 ({self.cpu_tuple_cost} + {self.cpu_operator_cost}) = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
         return lines
 
     def _math_functionscan(self, node):
         lines = []
+        rows = node.get("Plan Rows", 0)
+        total = node.get("Total Cost", 0)
+        computed = rows * self.cpu_tuple_cost
         lines.append(f"Execution Model: Invokes SETOF function logic.")
-        lines.append(f"Cost: cpu_tuple_cost ({self.cpu_tuple_cost}) per generated tuple.")
+        lines.append(f"Formula: rows \u00d7 cpu_tuple_cost")
+        lines.append(f"Computation: {rows} \u00d7 {self.cpu_tuple_cost} = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
         return lines
 
     def _math_memoize(self, node):
+        child = self._get_primary_child(node)
+        child_cost = child.get("Total Cost", 0)
+        rows = node.get("Plan Rows", 0)
+        total = node.get("Total Cost", 0)
+        
+        # Memoization overhead (hashing lookup)
+        memo_cpu = rows * 0.001 
+        computed = child_cost + memo_cpu
+        
         lines = []
         lines.append("Cache Logic: Stores results of inner-loop joins to avoid repeated calculations.")
-        lines.append(f"Startup Penalty: cpu_tuple_cost ({self.cpu_tuple_cost}) for initial cache population.")
+        lines.append(f"Formula: Child_Cost ({child_cost:.2f}) + lookup_overhead")
+        lines.append(f"Computation: {child_cost:.2f} + {memo_cpu:.2f} = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
         return lines
 
     def _math_unique(self, node):
+        child = self._get_primary_child(node)
+        child_cost = child.get("Total Cost", 0)
+        rows = node.get("Plan Rows", 0)
+        total = node.get("Total Cost", 0)
+        computed = child_cost + (rows * self.cpu_operator_cost)
         lines = []
-        lines.append(f"Dedup Logic: comparison_cost * num_cols * T(R) for adjacent duplicates.")
+        lines.append(f"Dedup Model: Child_Cost ({child_cost:.2f}) + (rows \u00d7 cpu_operator_cost)")
+        lines.append(f"Computation: {child_cost:.2f} + ({rows} \u00d7 {self.cpu_operator_cost}) = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
         return lines
 
     def _math_group(self, node):
+        child = self._get_primary_child(node)
+        child_cost = child.get("Total Cost", 0)
+        rows = node.get("Plan Rows", 0)
+        total = node.get("Total Cost", 0)
+        computed = child_cost + (rows * self.cpu_operator_cost)
         lines = []
-        lines.append(f"Grouping Penalty: cpu_operator_cost ({self.cpu_operator_cost}) * group_keys for every input row.")
+        lines.append(f"Grouping Model: Child_Cost ({child_cost:.2f}) + (rows \u00d7 cpu_operator_cost)")
+        lines.append(f"Computation: {child_cost:.2f} + ({rows} \u00d7 {self.cpu_operator_cost}) = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
         return lines
 
     def _math_setop(self, node):
+        child = self._get_primary_child(node)
+        child_cost = child.get("Total Cost", 0)
+        rows = node.get("Plan Rows", 0)
+        total = node.get("Total Cost", 0)
+        computed = child_cost + (rows * self.cpu_operator_cost)
         lines = []
-        lines.append(f"Set Operation: comparison_cost * num_distinct_cols * T(R).")
+        lines.append(f"Set Operation Model: Child_Cost ({child_cost:.2f}) + (rows \u00d7 cpu_operator_cost)")
+        lines.append(f"Computation: {child_cost:.2f} + ({rows} \u00d7 {self.cpu_operator_cost}) = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
         return lines
 
     def _math_result(self, node):
+        child = self._get_primary_child(node)
+        child_cost = child.get("Total Cost", 0)
+        total = node.get("Total Cost", 0)
+        computed = child_cost + 0.01 # Minimal evaluation overhead
+        
         lines = []
         lines.append("Result Node: Constant expression evaluation or wrapper for child output.")
+        lines.append(f"Formula: Child_Cost ({child_cost:.2f}) + eval_overhead")
+        lines.append(f"Computation: {child_cost:.2f} + 0.01 = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
         return lines
 
     def _math_lockrows(self, node):
+        child = self._get_primary_child(node)
+        child_cost = child.get("Total Cost", 0)
+        rows = node.get("Plan Rows", 0)
+        total = node.get("Total Cost", 0)
+        # Lock overhead per row
+        lock_cpu = rows * 0.01
+        computed = child_cost + lock_cpu
+        
         lines = []
-        lines.append(f"Locking Overhead: cpu_tuple_cost ({self.cpu_tuple_cost}) per row updated.")
+        lines.append(f"LockRows: Applies row-level locks for concurrency control.")
+        lines.append(f"Formula: Child_Cost ({child_cost:.2f}) + (rows \u00d7 lock_overhead)")
+        lines.append(f"Computation: {child_cost:.2f} + {lock_cpu:.2f} = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
         return lines
 
     def _math_bitmapscan(self, node):
@@ -452,38 +797,79 @@ class QueryAnnotator:
         rel   = node.get("Relation Name") or node.get("Index Name", "relation")
         if "Index" in ntype:
             # Bitmap Index Scan — Phase 1: traverse index, mark matching pages in bitmap
-            cpu = rows * self.cpu_operator_cost
-            lines.append(f"Formula (Phase 1): rows × cpu_operator_cost  [bitmap construction]")
-            lines.append(f"Input: rows={rows}, cpu_operator_cost={self.cpu_operator_cost}")
-            lines.append(f"CPU Cost (index traversal \u2192 bitmap): {rows} × {self.cpu_operator_cost} = {cpu:.2f}")
-            lines.append(f"I/O: Sequential index page reads (much cheaper than random heap I/O)")
-            lines.append(f"Derivation Result: {total:.2f} cost units.")
+            t_r_idx, b_r_idx = self.preprocessor.get_table_stats(rel)
+            height = math.ceil(math.log10(max(1.0, t_r_idx)))
+            io = height * self.random_page_cost
+            cpu = rows * (self.cpu_index_tuple_cost + self.cpu_operator_cost)
+            computed = io + cpu
+            
+            lines.append(f"Formula (Phase 1): (height \u00d7 random_page_cost) + (rows \u00d7 [cpu_index_tuple_cost + cpu_operator_cost])")
+            lines.append(f"Input: rows={rows}, T(R)={t_r_idx}, Height \u2248 {height}")
+            lines.append(f"Computation: ({height} \u00d7 {self.random_page_cost}) + ({rows} \u00d7 [{self.cpu_index_tuple_cost} + {self.cpu_operator_cost}]) = {computed:.2f}")
+            lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+            lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
+            lines.append("\u2022 Note: Planner cost may differ from physical estimates due to caching and index-layer optimizations.")
         else:
             # Bitmap Heap Scan — Phase 2: read heap pages indicated by bitmap
             t_r, b_r = self.preprocessor.get_table_stats(rel)
             t_r = max(1.0, t_r); b_r = max(1.0, b_r)
+            
+            # Fetch correlation for urn-model scaling
+            child = self._get_primary_child(node)
+            cond = child.get("Index Cond", "")
+            match = re.search(r'\(([^<>=!\s]+)', cond)
+            col = match.group(1) if match else ""
+            corr = abs(self.preprocessor.get_column_correlation(rel, col))
+            
+            # Clustering Power logic
+            power = 1.0 / max(0.01, corr)
             selectivity = rows / t_r
-            pages_est = min(b_r, math.ceil(b_r * selectivity))
-            # PostgreSQL interpolates between random_page_cost and seq_page_cost
-            # as the fraction of pages fetched grows toward 1.0
-            eff_cost = self.random_page_cost + selectivity * (self.seq_page_cost - self.random_page_cost)
-            eff_cost = max(self.seq_page_cost, min(self.random_page_cost, eff_cost))
-            lines.append(f"Formula (Phase 2): pages_fetched × effective_page_cost + cpu_cost")
-            lines.append(f"Input: selectivity={selectivity*100:.4f}%, pages_est≈{pages_est}, T(R)={t_r:.0f}")
-            lines.append(f"Parameters: seq_page_cost={self.seq_page_cost}, random_page_cost={self.random_page_cost}")
-            lines.append(f"I/O Cost: {pages_est} pages × interpolated_page_cost (between seq & random)")
-            lines.append(f"Note: Bitmap I/O is more sequential than Index Scan — fewer random accesses")
-            lines.append(f"Derivation Result: {total:.2f} cost units.")
+            eff_pages = b_r * (1 - (1 - selectivity)**power)
+            
+            io_cost = eff_pages * self.random_page_cost
+            cpu_cost = rows * (self.cpu_tuple_cost + self.cpu_index_tuple_cost)
+            child = self._get_primary_child(node)
+            child_cost = child.get("Total Cost", 0)
+            computed = child_cost + io_cost + cpu_cost
+            
+            lines.append(f"Formula (Phase 2): child_cost + (eff_pages \u00d7 random_page_cost) + CPU")
+            lines.append(f"I/O Model: Mackert & Lohman Urn \u2192 Effective heap pages \u2248 {eff_pages:.2f}")
+            lines.append(f"Computation: {child_cost:.2f} + ({eff_pages:.2f} \u00d7 {self.random_page_cost}) + {cpu_cost:.2f} = {computed:.2f}")
+            lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+            lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
+            lines.append("\u2022 Note: Planner cost may differ from physical estimates due to caching, correlation factors, and internal heuristics.")
         return lines
 
     def _math_bitmap_logic(self, node):
+        plans = node.get("Plans", [])
+        child_cost = sum(p.get("Total Cost", 0) for p in plans)
+        total = node.get("Total Cost", 0)
+        # Bitwise logical overhead
+        logic_cpu = len(plans) * 0.1 
+        computed = child_cost + logic_cpu
+        
         lines = []
-        lines.append(f"Bitwise Operation: complexity 100 * cpu_operator_cost per bitmap entry.")
+        lines.append(f"Bitwise Operation: complexity {len(plans)} \u00d7 0.1 cost per bitmap entry.")
+        lines.append(f"Computation: {child_cost:.2f} + {logic_cpu:.2f} = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
         return lines
 
     def _math_windowagg(self, node):
+        child = self._get_primary_child(node)
+        child_cost = child.get("Total Cost", 0)
+        rows = node.get("Plan Rows", 0)
+        total = node.get("Total Cost", 0)
+        
+        # Window function overhead (sorting/partitioning already handled by child)
+        window_cpu = rows * (self.cpu_tuple_cost + self.cpu_operator_cost)
+        computed = child_cost + window_cpu
+        
         lines = []
-        lines.append(f"Windowing Complexity: cpu_tuple_cost + 2 * cpu_operator_cost for partition/ordering pass.")
+        lines.append(f"Windowing Complexity: (cpu_tuple_cost + cpu_operator_cost) per row.")
+        lines.append(f"Computation: {child_cost:.2f} + ({rows} \u00d7 {self.cpu_tuple_cost + self.cpu_operator_cost}) = {computed:.2f}")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
         return lines
 
     # --------------------------------------------------------------------------
@@ -507,9 +893,6 @@ class QueryAnnotator:
         # -- PROCEDURAL EXPLANATION (HOW) --
         if 'Scan' in ntype:
             if ntype == 'Seq Scan':
-                how_lines.append(f"Performs a physical 'Full Table Scan' on '{rel}'.")
-                how_lines.append("PostgreSQL reads the entire heap file from disc sequentially.")
-                
                 if self.scan_filter == 'All':
                     success, alt_p = self.get_alternative_plan(query, ['enable_seqscan'])
                     if success:
@@ -530,12 +913,10 @@ class QueryAnnotator:
                                 why_lines.append(f"Result: Seq Scan chosen despite index appearing cheaper — full-table random I/O overhead exceeds sequential throughput.")
                             why_lines.append(f"Alternative path derivation ({alt_n['Node Type']}):{chr(10)}{alt_math}")
                         else:
-                            why_lines.append(f"Index Check: No applicable index found on '{rel}' — Seq Scan is the only option.")
+                            why_lines.append(f"Index Check: No applicable index found on '{rel}'")
 
             elif 'Index' in ntype:
                 idx = node.get('Index Name', 'Primary Index')
-                how_lines.append(f"Conducts high-speed B-Tree lookup using index '{idx}'.")
-                how_lines.append(f"Direct random-access I/O (random_page_cost = {self.random_page_cost}).")
                 # Competitive analysis vs Seq Scan
                 if self.scan_filter == 'All':
                     s, alt_p = self.get_alternative_plan(query,
@@ -566,25 +947,14 @@ class QueryAnnotator:
                                      f"reducing disk I/O significantly.")
 
         elif 'Join' in ntype or ntype == 'Nested Loop':
-            how_lines.append(f"Implements the {ntype} join algorithm.")
-            if ntype == 'Hash Join':
-                how_lines.append("Builds an in-memory Hash Table of the inner relation (Work_Mem), then probes with the outer relation.")
-            elif ntype == 'Nested Loop':
-                how_lines.append("Standard Cartesian product approach with conditional filtering (O(N*M) complexity).")
-            
             self._add_exhaustive_join_aqp(why_lines, query, node, rel)
 
         elif ntype == 'Sort':
-            how_lines.append(f"Sorts tuples on keys: {', '.join(node.get('Sort Key', []))}.")
-            how_lines.append(f"Utilizes {node.get('Sort Method', 'Quicksort')} algorithm.")
-        else:
-            # Catch-all for less common nodes
-            how_lines.append(f"Executes a {ntype} node in the processing pipeline.")
-
+            pass
         # (Bypass detection now handled in annotate_query before annotations run)
 
-        how_str = "\n".join([f"   • {l}" for l in how_lines])
-        why_str = "\n".join([f"   ➜ {l}" for l in why_lines]) if why_lines else ""
+        how_str = "\n".join(how_lines)
+        why_str = "\n".join(why_lines) if why_lines else ""
         return how_str, why_str
 
     def _add_exhaustive_join_aqp(self, why_list, query, node, rel):
@@ -653,42 +1023,54 @@ class QueryAnnotator:
             lines.append(f">>> \u2022 Build Phase CPU: {inner_rows} \u00d7 {self.cpu_operator_cost} = {cpu_build:.2f}")
             lines.append(f">>> \u2022 Probe Phase CPU: {outer_rows} \u00d7 {self.cpu_operator_cost} = {cpu_probe:.2f}")
             lines.append(f">>> \u2022 Computation: {outer_cost:.2f} + {inner_cost:.2f} + {cpu_build:.2f} + {cpu_probe:.2f} = {computed_hj:.2f}")
-            lines.append(f">>> \u2022 Formula Result: {computed_hj:.2f} cost units.")
-            lines.append(f">>> \u2022 PostgreSQL Cost: {total:.2f} cost units.")
+            lines.append(f">>> \u2022 FORMULA RESULT: {computed_hj:.2f} cost units.")
+            lines.append(f">>> \u2022 POSTGRESQL COST: {total:.2f} cost units.")
+            j_meta = self._get_join_meta(node)
+            lines.append(f">>> \u2022 Join Condition: {j_meta}")
         elif ntype == 'Nested Loop':
-            # Use startup-adjusted inner cost to avoid inflating by one-time startup overhead.
-            # The inner plan's startup cost (e.g. hash build) is paid once, not T(Outer) times.
-            inner_startup = inner.get('Startup Cost', 0)
-            inner_run     = max(0, inner_cost - inner_startup)
-            inner_per_row = inner_run / max(1, inner_rows)
-            computed_nl   = outer_cost + inner_startup + outer_rows * inner_per_row
-            lines.append(f">>> \u2022 Formula: Cost(Outer) + Startup(Inner) + [T(Outer) \u00d7 RunCost(Inner)/T(Inner)]")
+            computed_nl = outer_cost + (outer_rows * inner_cost)
+            lines.append(f">>> \u2022 Formula: Cost(Outer) + T(Outer) \u00d7 (Full Inner Scan cost per lookup)")
             lines.append(f">>> \u2022 Input: T(Outer)={outer_rows}, Cost(Outer)={outer_cost:.2f}, "
-                         f"T(Inner)={inner_rows}, Cost(Inner)={inner_cost:.2f}")
-            lines.append(f">>> \u2022 Inner breakdown: Startup={inner_startup:.2f}, Run={inner_run:.2f}, Per-row\u2248{inner_per_row:.4f}")
-            lines.append(f">>> \u2022 Computation: {outer_cost:.2f} + {inner_startup:.2f} + [{outer_rows} \u00d7 {inner_per_row:.4f}] = {computed_nl:.2f}")
-            lines.append(f">>> \u2022 Formula Result: {computed_nl:.2f} cost units.")
-            if abs(total - computed_nl) / max(1.0, total) > 0.3:
-                lines.append(
-                    f">>> \u2022 Note: PostgreSQL ({total:.2f}) differs because the forced alternative plan "
-                    f"restructures the entire query tree; the inner plan here includes join overhead "
-                    f"not present in the original plan context."
-                )
-            lines.append(f">>> \u2022 PostgreSQL Cost: {total:.2f} cost units.")
+                         f"Cost(Inner Lookup)={inner_cost:.2f}")
+            lines.append(f">>> \u2022 Mechanism: Each outer tuple performs a full index lookup (\u2248 Index Scan cost per row).")
+            lines.append(f">>> \u2022 Computation: {outer_cost:.2f} + [{outer_rows} \u00d7 {inner_cost:.2f}] = {computed_nl:.2f}")
+            lines.append(f">>> \u2022 FORMULA RESULT: {computed_nl:.2f} cost units.")
+            lines.append(f">>> \u2022 POSTGRESQL COST: {total:.2f} cost units.")
+            j_meta = self._get_join_meta(node)
+            lines.append(f">>> \u2022 Join Condition: {j_meta}")
         elif ntype == 'Merge Join':
             cpu_merge = (outer_rows + inner_rows) * self.cpu_operator_cost
             computed_mj = outer_cost + inner_cost + cpu_merge
-            lines.append(f">>> \u2022 Formula: Cost(Outer) + Cost(Inner) + (T(Outer) + T(Inner)) \u00d7 cpu_operator_cost")
+            lines.append(f">>> \u2022 Formula: Cost(Outer) + Cost(Inner) + (T(Outer) + T(Inner)) \u00d7 cpu_operator_cost + Sort(Outer) + Sort(Inner)")
             lines.append(f">>> \u2022 Input: T(Outer)={outer_rows}, Cost(Outer)={outer_cost:.2f}, "
                          f"T(Inner)={inner_rows}, Cost(Inner)={inner_cost:.2f}")
             lines.append(f">>> \u2022 Prerequisite: Both inputs sorted on join key (O(N log N) overhead if not pre-sorted).")
             lines.append(f">>> \u2022 Merge CPU: ({outer_rows} + {inner_rows}) \u00d7 {self.cpu_operator_cost} = {cpu_merge:.2f}")
             lines.append(f">>> \u2022 Computation: {outer_cost:.2f} + {inner_cost:.2f} + {cpu_merge:.2f} = {computed_mj:.2f}")
-            lines.append(f">>> \u2022 Formula Result: {computed_mj:.2f} cost units.")
-            lines.append(f">>> \u2022 PostgreSQL Cost: {total:.2f} cost units.")
+            lines.append(f">>> \u2022 FORMULA RESULT: {computed_mj:.2f} cost units.")
+            lines.append(f">>> \u2022 POSTGRESQL COST: {total:.2f} cost units.")
+            j_meta = self._get_join_meta(node)
+            lines.append(f">>> \u2022 Join Condition: {j_meta}")
+            lines.append(f"Matches sorted inputs in single linear pass (Keys: {j_meta}).")
         else:
-            lines.append(f">>> \u2022 PostgreSQL Cost: {total:.2f} cost units.")
+            lines.append(f">>> \u2022 POSTGRESQL COST: {total:.2f} cost units.")
         return '\n'.join(lines)
+
+    def _get_join_meta(self, node):
+        """Robustly extract join keys from any join node type."""
+        ntype = node.get("Node Type", "")
+        # Try primary keys first based on algorithm
+        primary = node.get("Hash Cond") or node.get("Merge Cond") or node.get("Join Filter")
+        if primary: return primary
+        
+        # Deep search: check inner child's Index Cond (Nested Loop detail)
+        plans = node.get("Plans", [])
+        if len(plans) > 1:
+            inner = plans[1]
+            deep = inner.get("Index Cond") or inner.get("Filter")
+            if deep: return deep
+            
+        return "Not explicitly specified (Implicit Join)"
 
     def _find_node_by_type(self, node, targets):
         if node.get('Node Type') in targets: return node
@@ -735,15 +1117,11 @@ class QueryAnnotator:
             f">>> \u2022 Parameters: seq_page_cost={self.seq_page_cost}, cpu_tuple_cost={self.cpu_tuple_cost}",
             f">>> \u2022 Base I/O: {b_r:.0f} \u00d7 {self.seq_page_cost} + {t_r:.0f} \u00d7 {self.cpu_tuple_cost} = {base:.2f}",
         ]
-        # If formula diverges from PG's actual cost, show a clear explanation
-        if abs(actual - base) / max(1.0, actual) > 0.05:
-            lines.append(
-                f">>> \u2022 Note: PostgreSQL reports {actual:.2f} (our formula: {base:.2f}). "
-                f"Planner uses pg_class stats from last ANALYZE which may differ from "
-                f"live table size; also includes join-predicate evaluation overhead."
-            )
-        lines.append(f">>> \u2022 Formula Result: {base:.2f} cost units.")
-        lines.append(f">>> \u2022 PostgreSQL Cost: {actual:.2f} cost units.")
+        lines.append(f">>> \u2022 FORMULA RESULT: {base:.2f} cost units.")
+        lines.append(f">>> \u2022 POSTGRESQL COST: {actual:.2f} cost units.")
+        filt = node.get("Filter")
+        if filt:
+            lines.append(f">>> • Filter Condition: {filt}")
         return '\n'.join(lines)
 
     def _get_alt_math(self, node):
@@ -757,29 +1135,85 @@ class QueryAnnotator:
             idx  = node.get('Index Name', 'B-Tree index')
             rel  = node.get('Relation Name', '')
             t_r, b_r = self.preprocessor.get_table_stats(rel)
-            sel  = rows / max(1, t_r)
+            t_r = max(1.0, t_r); b_r = max(1.0, b_r)
+            sel  = max(1.0/t_r, rows / t_r)
             cpu  = rows * (self.cpu_index_tuple_cost + self.cpu_tuple_cost)
-            io   = max(0.0, total - cpu)
-            lines.append(f">>> \u2022 Formula: (rows \u00d7 cpu_index_tuple_cost) + (rows \u00d7 cpu_tuple_cost) + I/O")
-            if sel > 1.0:
-                # rows > T(R): PostgreSQL's join-context row estimate; cap display to 100%
-                lines.append(f">>> \u2022 Input: selectivity\u2248{min(sel,1.0)*100:.4f}% [join-adjusted], rows={rows}, T(R)={t_r}, relation='{rel}'")
-                lines.append(f">>> \u2022 Note: Selectivity >100% due to join-context row multiplier in alternative plan")
+            
+            # Fetch correlation 
+            cond = node.get("Index Cond", "")
+            match = re.search(r'\(([^<>=!\s]+)', cond)
+            col = match.group(1) if match else ""
+            corr = abs(self.preprocessor.get_column_correlation(rel, col))
+            
+            # Refined multi-component I/O computation (0.25 cache factor)
+            height = max(1.0, math.ceil(math.log(t_r, 100))) if t_r > 1 else 1.0
+            leaf_pages = math.ceil(rows / 100.0)
+            idx_io = (height * 0.1 + leaf_pages * 0.25) * self.random_page_cost
+            if "Only" in ntype:
+                heap_io = 0.0
+                eff_pages = 0.0
+                urn_prob = 0.0
             else:
-                lines.append(f">>> \u2022 Input: selectivity={sel*100:.4f}%, rows={rows}, T(R)={t_r}, relation='{rel}'")
-            lines.append(f">>> \u2022 Parameters: cpu_index_tuple_cost={self.cpu_index_tuple_cost}, "
-                         f"cpu_tuple_cost={self.cpu_tuple_cost}, random_page_cost={self.random_page_cost}")
-            lines.append(f">>> \u2022 CPU Cost: {rows} \u00d7 ({self.cpu_index_tuple_cost} + {self.cpu_tuple_cost}) = {cpu:.2f}")
-            lines.append(f">>> \u2022 I/O Cost (random heap access via '{idx}'): {io:.2f}")
-            lines.append(f">>> \u2022 Derivation Result: {total:.2f} cost units.")
+                power = 1.0 / max(0.01, corr)
+                urn_prob = (1 - (1 - sel)**power)
+                eff_pages = b_r * urn_prob
+                heap_io = eff_pages * self.random_page_cost
+            
+            computed = cpu + idx_io + heap_io
+            
+            lines.append(f">>> \u2022 Formula: Index_IO ({idx_io:.2f}) + Heap_IO ({heap_io:.2f}) + CPU ({cpu:.2f})")
+            lines.append(f">>> \u2022 Input: rows={rows}, Corr={corr:.2f}")
+            if "Only" in ntype:
+                lines.append(">>> \u2022 I/O Model: Index Only Scan. Visibility Map marks tuples as all-visible.")
+            else:
+                lines.append(">>> \u2022 I/O Model: Mackert & Lohman Urn (Physical Page Distribution Model)")
+                lines.append(f">>>    \u2022 Selectivity: {sel:.6f} (\u1d4a/\u1d4b)")
+                lines.append(f">>>    \u2022 Page Hit Probability: {urn_prob:.4f} [1 - (1-\u1d4a/\u1d4b)\u1d4f]")
+                lines.append(f">>>    \u2022 Effective Page Count: {eff_pages:.2f} (Total Blocks: {b_r:.0f})")
+            
+            lines.append(f">>> \u2022 Computation: {idx_io:.2f} + {heap_io:.2f} + {cpu:.2f} = {computed:.2f}")
+            lines.append(f">>> \u2022 FORMULA RESULT: {computed:.2f} cost units.")
+            lines.append(f">>> \u2022 POSTGRESQL COST: {self._fmt_cost(total)} cost units.")
+            lines.append(f">>> \u2022 Note: PostgreSQL cost may differ due to the Mackert & Lohman model, caching effects, and correlation between index and heap layout.")
+            
+            # --- TASK 1: Detailed Index Scan Info ---
+            idx_cond = node.get("Index Cond")
+            if not idx_cond or idx_cond == "No filter":
+                itype, ikeys = self.preprocessor.get_index_info(idx)
+                lines.append(f">>> \u2022 Index Cond: No indexable predicate")
+                lines.append(f"\u2022 Index Used: {idx} ({itype} on {ikeys})")
+            else:
+                lines.append(f">>> \u2022 Index Cond: {idx_cond}")
+                filt = node.get("Filter")
+                if filt:
+                    lines.append(f">>> \u2022 Filter: {filt}")
         elif 'Bitmap' in ntype:
-            lines.append(f">>> \u2022 Formula: Two-phase I/O \u2014 Bitmap Index Scan \u2192 Bitmap Heap Scan")
-            lines.append(f">>> \u2022 Phase 1: Index scan builds a bitmap of matching page/tuple locations")
-            lines.append(f">>> \u2022 Phase 2: Heap pages read via cost interpolated between "
-                         f"seq ({self.seq_page_cost}) and random ({self.random_page_cost})")
-            lines.append(f">>> \u2022 Derivation Result: {total:.2f} cost units.")
+            rel = node.get('Relation Name', 'relation')
+            t_r, b_r = self.preprocessor.get_table_stats(rel)
+            t_r = max(1.0, t_r); b_r = max(1.0, b_r)
+            sel = rows / t_r
+            
+            # Fetch correlation for urn-model scaling
+            corr = 0.5 # Default for alt analysis if col unknown
+            power = 1.0 / max(0.01, corr)
+            urn_prob = (1 - (1 - sel)**power)
+            eff_pages = b_r * urn_prob
+            
+            io_cost = eff_pages * self.random_page_cost
+            cpu_cost = rows * (self.cpu_tuple_cost + self.cpu_index_tuple_cost)
+            computed = io_cost + cpu_cost
+            
+            lines.append(f">>> \u2022 Formula: Mackert & Lohman Urn (Phase 2 Heap Fetch)")
+            lines.append(f">>> \u2022 I/O Model: Mackert & Lohman Urn (Physical Page Distribution Model)")
+            lines.append(f">>>    \u2022 Selectivity: {sel:.6f} (\u1d4a/\u1d4b)")
+            lines.append(f">>>    \u2022 Page Hit Probability: {urn_prob:.4f} [1 - (1-\u1d4a/\u1d4b)\u1d4f]")
+            lines.append(f">>>    \u2022 Effective Page Count: {eff_pages:.2f} (Total Blocks: {b_r:.0f})")
+            lines.append(f">>> \u2022 Computation: ({eff_pages:.2f} pages \u00d7 {self.random_page_cost}) + {cpu_cost:.2f} CPU = {computed:.2f}")
+            lines.append(f">>> \u2022 FORMULA RESULT: {computed:.2f} cost units.")
+            lines.append(f">>> \u2022 POSTGRESQL COST: {self._fmt_cost(total)} cost units.")
+            lines.append(f">>> \u2022 Note: PostgreSQL planner cost may differ from simple formula estimates due to factors like random page access, caching, correlation of data, and internal optimizations.")
         else:
-            lines.append(f">>> \u2022 Derivation Result: {total:.2f} cost units.")
+            lines.append(f">>> \u2022 POSTGRESQL COST: {self._fmt_cost(total)} cost units.")
         return '\n'.join(lines)
 
     def annotate_query(self, query):
@@ -806,35 +1240,32 @@ class QueryAnnotator:
             node_details_map[node["_ui_node_id"]] = self.format_node_details(node, step_num, how, why)
             step_descs_how.append(how)
 
+            # Content line formatting for HOW
+            how_lines = how.strip().split('\n')
+            # User requested: No bullet on the first line of HOW
+            how_formatted = '\n   '.join(how_lines)
+            
             entry = f"COMPONENT: {node.get('Node Type', 'Operation')}\n"
             if node.get('Relation Name'): entry += f"TARGET: {node.get('Relation Name')}\n"
-            entry += f"HOW: {how.strip()}\n"
-            if why: entry += f"WHY: {why.strip()}\n"
+            entry += f"[MATHEMATICAL DERIVATION]:\n   {how_formatted}\n"
+            
+            if why: 
+                why_lines = why.strip().split('\n')
+                if why_lines:
+                    # User requested: No arrow on first line of WHY
+                    if why_lines[0].startswith('\u2794 '):
+                        why_lines[0] = why_lines[0][2:]
+                    elif why_lines[0].startswith('➜ '):
+                        why_lines[0] = why_lines[0][2:]
+                    elif why_lines[0].startswith('>>> '):
+                        why_lines[0] = why_lines[0][4:]
+                why_formatted = '\n   '.join(why_lines)
+                entry += f"[PLAN SELECTION RATIONALE]:\n   {why_formatted}\n"
             
             if 'Scan' in node.get('Node Type', ''): access_annos.append(entry)
             else: process_annos.append(entry)
 
         traverse(qep[0]['Plan'])
-
-        # -- ELITE FEATURE: QUERY AUDIT & BOTTLENECK ANALYSIS --
-        audit_report = "=== ELITE QUERY AUDIT & BOTTLENECK ANALYSIS ===\n"
-        nodes_list = []
-        def flatten(n):
-            nodes_list.append(n)
-            for c in n.get('Plans', []): flatten(c)
-        flatten(qep[0]['Plan'])
-        
-        bottleneck = max(nodes_list, key=lambda x: x.get('Total Cost', 0))
-        audit_report += f"📍 PRIMARY BOTTLENECK: {bottleneck['Node Type']} on {bottleneck.get('Relation Name', 'Intermediate Data')}\n"
-        audit_report += f"   - This step accounts for { (bottleneck['Total Cost'] / (qep[0]['Plan']['Total Cost'] or 1)) * 100:.1f}% of the total execution time.\n"
-        
-        if bottleneck['Node Type'] == 'Seq Scan':
-            audit_report += f"💡 RECOMMENDATION: Create an index on the filtered columns of '{bottleneck['Relation Name']}' to eliminate this full scan.\n"
-        elif bottleneck['Node Type'] == 'Nested Loop' and bottleneck.get('Plan Rows', 0) > 1000:
-            audit_report += f"💡 RECOMMENDATION: The large row count indicates a Hash Join would likely be faster. Check if 'enable_hashjoin' is on.\n"
-        else:
-            audit_report += "💡 RECOMMENDATION: The current strategy is mathematically optimal for the given schema and statistics.\n"
-        audit_report += "="*50 + "\n\n"
 
         step_summary = ""
         for i, h in enumerate(step_descs_how):
@@ -849,14 +1280,31 @@ class QueryAnnotator:
             snum   = node.get('_step_num', 0)
             how_s, why_s = self.get_step_description(node, snum, query)
             heading = f"--- STEP {snum}: {ntype}" + (f" on '{rel}'" if rel else "") + " ---"
+            
+            how_lines = how_s.strip().split('\n')
+            # User requested: No bullet on the first line of HOW
+            how_formatted = '\n   '.join(how_lines)
+            
             entry = f"{heading}\n"
-            entry += f"HOW: {how_s.strip()}\n"
+            entry += f"[MATHEMATICAL DERIVATION]:\n   {how_formatted}\n"
+            
             if why_s:
-                entry += f"WHY: {why_s.strip()}\n"
+                why_lines = why_s.strip().split('\n')
+                if why_lines:
+                    # User requested: No arrow on first line of WHY
+                    if why_lines[0].startswith('\u2794 '):
+                        why_lines[0] = why_lines[0][2:]
+                    elif why_lines[0].startswith('➜ '):
+                        why_lines[0] = why_lines[0][2:]
+                    elif why_lines[0].startswith('>>> '):
+                        why_lines[0] = why_lines[0][4:]
+                why_formatted = '\n   '.join(why_lines)
+                entry += f"[PLAN SELECTION RATIONALE]:\n   {why_formatted}\n"
+            
             ordered_entries.append(entry)
         collect_ordered(qep[0]['Plan'])
 
-        annotated_report = audit_report + "\n".join(ordered_entries)
+        annotated_report = "\n".join(ordered_entries)
 
         return {
             "query": query,

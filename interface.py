@@ -193,7 +193,7 @@ class AppInterface(tk.Tk):
         self.join_var = self._filter_row(flt, "Join Strategy",
             ["All", "Hash Join", "Nested Loop", "Merge Join"])
         self.scan_var = self._filter_row(flt, "Scan Method",
-            ["All", "Seq Scan", "Index Scan", "Bitmap Heap Scan"])
+            ["All", "Seq Scan", "Index Scan", "Index Only Scan", "Bitmap Heap Scan"])
 
         return outer
 
@@ -309,6 +309,10 @@ class AppInterface(tk.Tk):
         self.report_text.tag_configure("plain",      font=FONT, foreground=TEXT)
         self.report_text.tag_configure("alt_detail",  font=FONT,
                                        foreground="#94a3b8", spacing1=0)
+        self.report_text.tag_configure("math_res",    font=FONT_B, foreground=RED)
+        self.report_text.tag_configure("math_pg",     font=FONT_B, foreground=AMBER)
+        self.report_text.tag_configure("math_block",  font=FONT, foreground="#475569") # slate-grey for derivations
+        self.report_text.tag_configure("highlight",   font=FONT_B, foreground="#be185d") # pink for table names
 
     # ── Tabular View ──────────────────────────────────────────────────────
     def _tab_tabular(self, nb):
@@ -446,25 +450,49 @@ class AppInterface(tk.Tk):
         t = self.report_text
         t.config(state="normal"); t.delete("1.0","end")
 
+        current_tag = "plain"
         for line in res.get("annotated_query","").split("\n"):
             stripped = line.strip()
-            # Skip the audit block entirely (all its lines)
+            # Skip the audit block entirely
             if any(k in stripped for k in ("=== ELITE", "📍 PRIMARY", "💡 RECOMMENDATION",
                                            "====================", "Audit",
                                            "This step accounts for")):
                 continue
+                
             if stripped.startswith("--- STEP"):
+                current_tag = "plain"
                 t.insert("end", stripped + "\n", "step")
-            elif stripped.startswith("HOW:"):
-                t.insert("end", line + "\n", "how")
+            elif any(k in stripped for k in ("Join Condition:", "Index Cond:", "Filter Condition:", "Hash Key:", "Grouping By:", "Index Used:", "Matches sorted inputs")):
+                # Key info stays Green but matches Alt indentation if prefixed with >>>
+                if stripped.startswith(">>>"):
+                    t.insert("end", "      " + stripped[3:].lstrip() + "\n", "how")
+                else:
+                    t.insert("end", line + "\n", "how")
             elif stripped.startswith(">>>"):
+                # Muted details take precedence (no colored math results inside alt plans)
                 t.insert("end", "      " + stripped[3:].lstrip() + "\n", "alt_detail")
-            elif stripped.startswith("WHY:") or stripped.startswith("➜"):
-                t.insert("end", line + "\n", "why")
+            elif stripped.startswith("[MATHEMATICAL DERIVATION]"):
+                current_tag = "how"
+                t.insert("end", line + "\n", current_tag)
+            elif stripped.startswith("[PLAN SELECTION RATIONALE]"):
+                current_tag = "why"
+                t.insert("end", line + "\n", current_tag)
+            elif "RESULT:" in stripped or "COST:" in stripped:
+                t.insert("end", line + "\n", "math_important" if any(k in stripped for k in ("Join Condition:", "Index Cond:", "Filter Condition:", "Hash Key:", "Grouping By:")) else ("math_res" if "RESULT:" in stripped else "math_pg"))
+            elif any(k in stripped for k in ("Join Condition:", "Index Cond:", "Filter Condition:", "Hash Key:", "Grouping By:", "Index Used:", "Matches sorted inputs")):
+                t.insert("end", line + "\n", "how")
+            elif any(k in stripped for k in ("Formula:", "Computation:", "Input:", "Parameters:",
+                                           "Memory Model", "System Check", "Join Complexity",
+                                           "Phase CPU", "One-Pass", "HDD Spill", "Retention",
+                                           "Strategy:", "In-Memory Sort", "External Merge", "Mechanism:",
+                                           "B-Tree:", "I/O Model:", "Selectivity:", "Probability:", "Page Count:")):
+                t.insert("end", line + "\n", "math_block")
             elif stripped == "":
+                current_tag = "plain"
                 t.insert("end", "\n", "plain")
             else:
-                t.insert("end", line + "\n", "plain")
+                # Use current_tag for block consistency (HOW stays Green, WHY stays Amber)
+                t.insert("end", line + "\n", current_tag)
         t.config(state="disabled")
 
     # ── Tree ──────────────────────────────────────────────────────────────
@@ -565,7 +593,38 @@ class AppInterface(tk.Tk):
             "No mathematical derivation for this intermediate operator.")
         for w in (self.tree_det, self.graph_det):
             w.config(state="normal"); w.delete("1.0","end")
-            w.insert("end", d); w.config(state="disabled")
+            
+            current_tag = "plain"
+            for line in d.split("\n"):
+                stripped = line.strip()
+                if any(k in stripped for k in ("Join Condition:", "Index Cond:", "Filter Condition:", "Hash Key:", "Grouping By:", "Index Used:", "Matches sorted inputs")):
+                    w.insert("end", line + "\n", "how")
+                elif stripped.startswith(">>>"):
+                    w.insert("end", line + "\n", "alt_detail")
+                elif "FORMULA RESULT:" in stripped:
+                    w.insert("end", line + "\n", "math_res")
+                elif "POSTGRESQL COST:" in stripped:
+                    w.insert("end", line + "\n", "math_pg")
+                elif any(k in stripped for k in ("Join Condition:", "Index Cond:", "Filter Condition:", "Hash Key:", "Grouping By:", "Index Used:", "Matches sorted inputs")):
+                    w.insert("end", line + "\n", "how")
+                elif any(k in stripped for k in ("Formula:", "Computation:", "Input:", "Parameters:",
+                                               "Memory Model", "System Check", "Join Complexity",
+                                               "Phase CPU", "One-Pass", "HDD Spill", "Retention",
+                                               "Strategy:", "In-Memory Sort", "External Merge", "Mechanism:",
+                                               "B-Tree:", "I/O Model:", "Selectivity:", "Probability:", "Page Count:")):
+                    w.insert("end", line + "\n", "math_block")
+                elif "[PLAN SELECTION RATIONALE]" in stripped:
+                    current_tag = "why"
+                    w.insert("end", line + "\n", current_tag)
+                elif "[MATHEMATICAL DERIVATION]" in stripped:
+                    current_tag = "how"
+                    w.insert("end", line + "\n", current_tag)
+                elif stripped.startswith("Step"):
+                    w.insert("end", line + "\n", "step")
+                else:
+                    w.insert("end", line + "\n", current_tag)
+            
+            w.config(state="disabled")
 
     def on_tree_select(self, _):
         sel = self.qep_tree.selection()
