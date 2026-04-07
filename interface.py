@@ -1,575 +1,904 @@
+"""
+interface.py
+============
+Tkinter GUI for the PostgreSQL Query Comprehension Engine.
+
+Builds the main application window including the query editor, annotation
+panel, graph visualisation, tabular plan view, and results pane.
+"""
+
 import tkinter as tk
-from tkinter import ttk, messagebox
-import config
+from tkinter import ttk, messagebox, filedialog
+
+BG        = "#f0f2f8"
+SURFACE   = "#ffffff"
+SURFACE2  = "#f5f7fa"
+BORDER    = "#dde1ed"
+ACCENT    = "#5b5fcf"
+ACCENT_LT = "#eeeeff"
+TEXT      = "#1a1d3b"
+SUBTEXT   = "#64748b"
+GREEN     = "#137a42"
+AMBER     = "#92400e"
+RED       = "#b91c1c"
+STEP_BG   = "#f0f4ff"   # light indigo wash for step headings
+
+C_SCAN    = ("#dbeafe", "#3b82f6")
+C_JOIN    = ("#ede9fe", "#7c3aed")
+C_OTHER   = ("#fef9c3", "#d97706")
+
+PAD   = 14
+GAP   =  8
+
+FONT        = ("Segoe UI", 10)
+FONT_B      = ("Segoe UI", 10, "bold")
+FONT_SM     = ("Segoe UI",  9)
+FONT_LG     = ("Segoe UI", 12, "bold")
+FONT_MONO   = ("Consolas",  10)
+FONT_MONO_B = ("Consolas",  10, "bold")
+
 
 class AppInterface(tk.Tk):
     def __init__(self, run_annotation_cb):
-        print("Initializing AppInterface...")
         super().__init__()
-        print("Window created, setting title and geometry...")
-        self.title("SQL Query Plan Annotator")
-        self.geometry("1100x700")
+        self.title("QEP Annotator")
+        self.geometry("1560x940")
+        self.minsize(1100, 680)
+        self.configure(bg=BG)
         self.run_annotation_cb = run_annotation_cb
-        self.tree_item_to_node_id = {}
-        self.node_details_map = {}
-        print("Creating widgets...")
-        self.create_widgets()
-        print("AppInterface initialization complete.")
 
-    def on_zoom_slider(self, value):
-        target_scale = float(value)
-        factor = target_scale / self.zoom_scale if self.zoom_scale != 0 else 1.0
+        self.node_details_map  = {}
+        self.tree_item_to_node = {}
+        self.zoom_scale        = 1.0
+        self.show_math_var     = tk.BooleanVar(value=False)
+        self.expanded_steps    = set()
+        self.detail_math_expanded = {}
 
-        self.canvas.scale("all", 0, 0, factor, factor)
-        self.zoom_scale = target_scale
-        self.zoom_label.config(text=f"{int(self.zoom_scale * 100)}%")
+        self._styles()
+        self._layout()
 
-        # Show subtext only when zoom is at least 65%
-        if self.zoom_scale >= 0.65:
-            self.canvas.itemconfigure("subtext", state="normal")
-        else:
-            self.canvas.itemconfigure("subtext", state="hidden")
-        
-        # Show subtitle only when zoom is at least 40%
-        if self.zoom_scale >= 0.4:
-            self.canvas.itemconfigure("subtitle", state="normal")
-        else:
-            self.canvas.itemconfigure("subtitle", state="hidden")
+    # ──────────────────────────────────────────────────────────────────────────
+    #  STYLES
+    # ──────────────────────────────────────────────────────────────────────────
+    def _styles(self):
+        s = ttk.Style(self)
+        s.theme_use("clam")
+        s.configure(".", background=BG, foreground=TEXT, font=FONT,
+                    borderwidth=0, relief="flat")
+        s.configure("TFrame",   background=BG)
+        s.configure("TLabel",   background=BG, foreground=TEXT, font=FONT)
 
-        self._update_canvas_scrollregion()
+        # ── Notebook: force equal padding on selected & unselected ────────
+        tab_pad = [22, 10]
+        s.configure("TNotebook",      background=BG, tabmargins=[0, 0, 0, 0])
+        s.configure("TNotebook.Tab",  background=BG, foreground=SUBTEXT,
+                    font=FONT_B, padding=tab_pad)
+        s.map("TNotebook.Tab",
+              background=[("selected", SURFACE)],
+              foreground=[("selected", ACCENT)],
+              padding=[("selected", tab_pad)])   # ← same padding = no shrink
 
+        # treeview
+        s.configure("Treeview",
+                    background=SURFACE, foreground=TEXT,
+                    fieldbackground=SURFACE, rowheight=28, font=FONT)
+        s.configure("Treeview.Heading",
+                    background=SURFACE2, foreground=SUBTEXT,
+                    font=FONT_SM, relief="flat")
+        s.map("Treeview",
+              background=[("selected", ACCENT)],
+              foreground=[("selected", "#fff")])
 
-    def _update_canvas_scrollregion(self):
-        bbox = self.canvas.bbox("all")
-        if bbox:
-            self.canvas.config(scrollregion=(bbox[0]-40, bbox[1]-40, bbox[2]+40, bbox[3]+40))
+        # slim scrollbars
+        for o in ("Vertical", "Horizontal"):
+            s.configure(f"{o}.TScrollbar",
+                        background=BORDER, troughcolor=SURFACE2,
+                        arrowcolor=BORDER, borderwidth=0, relief="flat", width=8)
 
-    def create_widgets(self):
-        # Paned Window for Layout
-        main_paned = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
-        main_paned.pack(fill="both", expand=True, padx=10, pady=10)
+        # combobox
+        s.configure("TCombobox",
+                    fieldbackground=SURFACE2, background=SURFACE2,
+                    foreground=TEXT, selectbackground=ACCENT,
+                    selectforeground="#fff", arrowcolor=SUBTEXT)
+        s.map("TCombobox",
+              fieldbackground=[("readonly", SURFACE2)],
+              foreground=[("readonly", TEXT)])
 
-        # Left Frame: SQL Input and output
-        left_frame = ttk.Frame(main_paned)
-        main_paned.add(left_frame, weight=1)
-        
-        ttk.Label(left_frame, text="SQL Query:", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 5))
-        self.query_text = tk.Text(left_frame, height=12, font=("Consolas", 10))
-        self.query_text.insert("1.0", "select * from customer C, orders O where C.c_custkey = O.o_custkey;")
-        self.query_text.pack(fill="both", expand=True)
+        s.configure("TScale", background=SURFACE, troughcolor=BORDER)
+        s.configure("TPanedwindow", background=BORDER)
 
-        filter_frame = ttk.LabelFrame(left_frame, text="Planner Filters")
-        filter_frame.pack(fill="x", pady=(10, 0))
+    # ──────────────────────────────────────────────────────────────────────────
+    #  ROOT LAYOUT
+    # ──────────────────────────────────────────────────────────────────────────
+    def _layout(self):
+        self._topbar()
+        body = tk.Frame(self, bg=BG)
+        body.pack(fill="both", expand=True, padx=16, pady=(8, 14))
+        paned = ttk.PanedWindow(body, orient=tk.HORIZONTAL)
+        paned.pack(fill="both", expand=True)
+        left  = tk.Frame(paned, bg=BG)
+        right = tk.Frame(paned, bg=BG)
+        paned.add(left,  weight=1)
+        paned.add(right, weight=3)
+        self._left_panel(left)
+        self._right_panel(right)
 
-        ttk.Label(filter_frame, text="Join Method:").grid(row=0, column=0, sticky="w", padx=(8, 6), pady=8)
-        self.join_filter_var = tk.StringVar(value="All")
-        self.join_filter_combo = ttk.Combobox(
-            filter_frame,
-            textvariable=self.join_filter_var,
-            state="readonly",
-            values=["All", "Hash Join", "Nested Loop", "Merge Join"],
+    # ── Top bar ───────────────────────────────────────────────────────────
+    def _topbar(self):
+        bar = tk.Frame(self, bg=SURFACE, height=54)
+        bar.pack(fill="x")
+        bar.pack_propagate(False)
+
+        name_f = tk.Frame(bar, bg=SURFACE)
+        name_f.pack(side="left", padx=20, fill="y")
+        tk.Label(name_f, text="QEP Annotator", bg=SURFACE, fg=TEXT,
+                 font=("Segoe UI", 13, "bold")).pack(side="left", pady=16)
+        tk.Label(name_f, text="  PostgreSQL Query Plan Visualiser",
+                 bg=SURFACE, fg=SUBTEXT, font=FONT_SM).pack(side="left")
+
+        btn_f = tk.Frame(bar, bg=SURFACE)
+        btn_f.pack(side="right", padx=20, fill="y")
+
+        def mk(text, cmd, primary=False):
+            b = tk.Button(btn_f, text=text, command=cmd,
+                          bg=ACCENT if primary else SURFACE2,
+                          fg="#fff" if primary else TEXT,
+                          font=FONT_B, relief="flat", bd=0,
+                          cursor="hand2", padx=20, pady=0,
+                          activebackground="#4347a8" if primary else BORDER,
+                          activeforeground="#fff" if primary else TEXT)
+            b.pack(side="left", padx=5, pady=12, ipady=5)
+
+        mk("Clear",          self._clear_all,  primary=False)
+        mk("🚀  Annotate",   self.on_annotate, primary=True)
+
+    # ──────────────────────────────────────────────────────────────────────────
+    #  LEFT PANEL
+    # ──────────────────────────────────────────────────────────────────────────
+    def _left_panel(self, parent):
+        # Use pack so SQL card takes its natural content height
+        # (ensures both filter comboboxes are always fully visible)
+        sql_card = self._sql_card(parent)
+        sql_card.pack(fill="x", pady=(0, 4))
+        res_card = self._results_card(parent)
+        res_card.pack(fill="both", expand=True)
+
+    # ── SQL + Filters card ────────────────────────────────────────────────
+    def _sql_card(self, parent):
+        outer = tk.Frame(parent, bg=BG)
+        shell = tk.Frame(outer, bg=SURFACE)
+        shell.pack(fill="both", expand=True)
+
+        # Header
+        hdr = tk.Frame(shell, bg=SURFACE)
+        hdr.pack(fill="x", padx=PAD, pady=(PAD, 0))
+        tk.Label(hdr, text="SQL Query", bg=SURFACE, fg=TEXT, font=FONT_LG).pack(side="left")
+
+        # Code textarea — short height so filters below are always visible
+        self.query_text = tk.Text(
+            shell, font=FONT_MONO, bg=SURFACE2, fg="#2d3748",
+            insertbackground=ACCENT, relief="flat", bd=0,
+            height=4, padx=PAD, pady=PAD,
+            selectbackground=ACCENT_LT, selectforeground=TEXT)
+        self.query_text.insert("1.0",
+            "SELECT * FROM customer C, orders O\nWHERE C.c_custkey = O.o_custkey;")
+        self.query_text.pack(fill="x", padx=PAD, pady=(GAP, 0))
+
+        # Divider
+        tk.Frame(shell, bg=BORDER, height=1).pack(fill="x", pady=(GAP, 0))
+
+        # Filters
+        flt = tk.Frame(shell, bg=SURFACE)
+        flt.pack(fill="x", padx=PAD, pady=PAD)
+        tk.Label(flt, text="Planner Constraints",
+                 bg=SURFACE, fg=SUBTEXT,
+                 font=("Segoe UI", 8, "bold")).pack(anchor="w", pady=(0, 8))
+        self.join_var = self._filter_row(flt, "Join Strategy",
+            ["All", "Hash Join", "Nested Loop", "Merge Join"])
+        self.scan_var = self._filter_row(flt, "Scan Method",
+            ["All", "Seq Scan", "Index Scan", "Index Only Scan", "Bitmap Heap Scan"])
+
+        return outer
+
+    def _filter_row(self, parent, label, values):
+        row = tk.Frame(parent, bg=SURFACE)
+        row.pack(fill="x", pady=3)
+        tk.Label(row, text=label, bg=SURFACE, fg=SUBTEXT,
+                 font=FONT_SM, width=14, anchor="w").pack(side="left")
+        var = tk.StringVar(value="All")
+        ttk.Combobox(row, textvariable=var, state="readonly",
+                     values=values, font=FONT).pack(
+            side="left", fill="x", expand=True, padx=(8, 0))
+        return var
+
+    # ── Results + Performance card ────────────────────────────────────────
+    def _results_card(self, parent):
+        outer = tk.Frame(parent, bg=BG)
+
+        # — Results section — fixed 4-row treeview, no PanedWindow timing issues
+        res_shell = tk.Frame(outer, bg=SURFACE)
+        res_shell.pack(fill="x", pady=(8, 4))
+
+        res_hdr = tk.Frame(res_shell, bg=SURFACE)
+        res_hdr.pack(fill="x", padx=PAD, pady=(PAD, 0))
+        tk.Label(res_hdr, text="Query Results",
+                 bg=SURFACE, fg=TEXT, font=FONT_LG).pack(side="left")
+        tk.Label(res_hdr, text="  top 20 rows",
+                 bg=SURFACE, fg=SUBTEXT, font=FONT_SM).pack(side="left", pady=4)
+
+        data_f = tk.Frame(res_shell, bg=SURFACE)
+        data_f.pack(fill="x", padx=PAD, pady=(GAP, PAD))
+
+        self.data_tree = ttk.Treeview(data_f, height=8)
+        vsb_d = ttk.Scrollbar(data_f, orient="vertical",   command=self.data_tree.yview)
+        hsb_d = ttk.Scrollbar(data_f, orient="horizontal", command=self.data_tree.xview)
+        self.data_tree.configure(yscrollcommand=vsb_d.set, xscrollcommand=hsb_d.set)
+        hsb_d.pack(side="bottom", fill="x")
+        vsb_d.pack(side="right",  fill="y")
+        self.data_tree.pack(fill="x")
+
+        # — Performance section — fills all remaining vertical space
+        perf_shell = tk.Frame(outer, bg=SURFACE)
+        perf_shell.pack(fill="both", expand=True)
+
+        perf_hdr = tk.Frame(perf_shell, bg=SURFACE)
+        perf_hdr.pack(fill="x", padx=PAD, pady=(PAD, 0))
+        tk.Label(perf_hdr, text="Query Performance",
+                 bg=SURFACE, fg=TEXT, font=FONT_LG).pack(side="left")
+
+        tk.Frame(perf_shell, bg=BORDER, height=1).pack(fill="x", pady=(4, 0))
+
+        self.perf_frame = tk.Frame(perf_shell, bg=SURFACE)
+        self.perf_frame.pack(fill="both", expand=True, padx=PAD, pady=PAD)
+
+        self._perf_labels = {}
+        for key, icon in [("Planning Time",  "📐"),
+                          ("Execution Time", "⚡"),
+                          ("Total Cost",     "💰")]:
+            row = tk.Frame(self.perf_frame, bg=SURFACE)
+            row.pack(fill="x", pady=4)
+            tk.Label(row, text=f"{icon}  {key}", bg=SURFACE,
+                     fg=SUBTEXT, font=FONT_SM, width=18, anchor="w").pack(side="left")
+            val_lbl = tk.Label(row, text="—", bg=SURFACE,
+                               fg=TEXT, font=FONT_B, anchor="w")
+            val_lbl.pack(side="left")
+            self._perf_labels[key] = val_lbl
+
+        return outer
+
+    # ──────────────────────────────────────────────────────────────────────────
+    #  RIGHT PANEL — NOTEBOOK
+    # ──────────────────────────────────────────────────────────────────────────
+    def _right_panel(self, parent):
+        shell = tk.Frame(parent, bg=SURFACE)
+        shell.pack(fill="both", expand=True, padx=(8, 0))
+        nb = ttk.Notebook(shell)
+        nb.pack(fill="both", expand=True)
+        self.notebook = nb
+        self._tab_report(nb)
+        self._tab_tabular(nb)
+        self._tab_graph(nb)
+
+    # ── Annotated Report ──────────────────────────────────────────────────
+    def _tab_report(self, nb):
+        f = tk.Frame(nb, bg=SURFACE)
+        nb.add(f, text="  Annotated Query 📜  ")
+
+        self.report_text = tk.Text(
+            f, font=FONT, bg=SURFACE, fg=TEXT,
+            relief="flat", bd=0, wrap="word",
+            spacing1=4, spacing2=1,
+            padx=PAD + 4, pady=PAD,
+            insertbackground=ACCENT,
+            selectbackground="#c7d2fe",
+            selectforeground=TEXT)
+        vsb = ttk.Scrollbar(f, command=self.report_text.yview)
+        self.report_text.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        self.report_text.pack(fill="both", expand=True)
+
+        # Tags
+        self.report_text.tag_configure("title",  font=("Segoe UI", 13, "bold"),
+                                       foreground=ACCENT, spacing1=4)
+        self.report_text.tag_configure("sql",    font=FONT_MONO_B,
+                                       foreground="#2d6a4f", spacing1=4)
+        self.report_text.tag_configure("audit",  font=FONT_B,
+                                       foreground=RED, spacing1=8)
+        # Step heading: indigo wash background-like look via foreground
+        self.report_text.tag_configure("step",   font=("Segoe UI", 10, "bold"),
+                                       foreground=ACCENT, spacing1=12, spacing3=2)
+        self.report_text.tag_configure("how",    font=FONT_B, foreground=GREEN, spacing1=2)
+        self.report_text.tag_configure("why",    font=("Segoe UI", 10, "italic"),
+                                       foreground=AMBER, spacing1=2)
+        self.report_text.tag_configure("plain",      font=FONT, foreground=TEXT)
+        self.report_text.tag_configure("alt_detail",  font=FONT,
+                                       foreground="#94a3b8", spacing1=0)
+        self.report_text.tag_configure("math_res",    font=FONT_B, foreground=RED)
+        self.report_text.tag_configure("math_pg",     font=FONT_B, foreground=AMBER)
+        self.report_text.tag_configure("math_block",  font=FONT, foreground="#475569") # slate-grey for derivations
+        self.report_text.tag_configure("highlight",   font=FONT_B, foreground="#be185d") # pink for table names
+        self.report_text.tag_configure("summary",     font=("Segoe UI", 11, "bold"),
+                                       foreground="#2563eb", spacing1=6, spacing3=2)
+        self.report_text.tag_configure("summary_item", font=FONT, foreground="#1e293b",
+                                       lmargin1=20, lmargin2=40, spacing1=1)
+        self.report_text.tag_configure("center", justify="center")
+        self.report_text.tag_configure("summary_access", font=FONT_B, foreground="#0f766e",
+                                       lmargin1=24, lmargin2=44, spacing1=1)
+        self.report_text.tag_configure("summary_join", font=FONT_B, foreground="#7c3aed",
+                                       lmargin1=24, lmargin2=44, spacing1=1)
+        self.report_text.tag_configure("summary_query", font=("Consolas", 9), foreground="#1e293b",
+                                       lmargin1=24, lmargin2=44, spacing1=1)
+        self.report_text.tag_configure("inline_query_heading",
+                                       font=("Segoe UI", 12, "bold"),
+                                       foreground="#1d4ed8",
+                                       lmargin1=24, lmargin2=44, spacing1=4, spacing3=2)
+        self.report_text.tag_configure(
+            "code_block",
+            font=("Consolas", 9),
+            foreground="#1e293b",
+            background="#f3f4f6",
+            lmargin1=28,
+            lmargin2=48,
+            rmargin=18,
+            spacing1=4,
+            spacing3=6
         )
-        self.join_filter_combo.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=8)
+        self.report_text.tag_configure("math_toggle", font=("Segoe UI", 9, "bold", "underline"),
+                                       foreground=ACCENT, spacing1=8)
+        self.report_text.tag_configure("mech", font=("Segoe UI", 10, "italic"),
+                                       foreground="#475569", spacing1=1)
+        self.report_text.tag_configure("metrics", font=("Segoe UI", 9, "bold"),
+                                       foreground="#be185d", spacing1=4)
+        self.report_text.tag_configure("rat", font=("Consolas", 10),
+                                       foreground="#ca8a04", spacing1=0)
+        self.report_text.tag_configure("mono", font=("Consolas", 9),
+                                       foreground="#475569", spacing1=0)
 
-        ttk.Label(filter_frame, text="Scan Method:").grid(row=1, column=0, sticky="w", padx=(8, 6), pady=(0, 8))
-        self.scan_filter_var = tk.StringVar(value="All")
-        self.scan_filter_combo = ttk.Combobox(
-            filter_frame,
-            textvariable=self.scan_filter_var,
-            state="readonly",
-            values=["All", "Seq Scan", "Index Scan", "Index Only Scan", "Bitmap Heap Scan"],
-        )
-        self.scan_filter_combo.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=(0, 8))
-        filter_frame.columnconfigure(1, weight=1)
+    # ── Tabular View ──────────────────────────────────────────────────────
+    def _tab_tabular(self, nb):
+        f = tk.Frame(nb, bg=BG)
+        nb.add(f, text="  Tabular View 📊  ")
+        vp = ttk.PanedWindow(f, orient=tk.VERTICAL)
+        vp.pack(fill="both", expand=True, padx=PAD, pady=PAD)
 
-        btn_frame = ttk.Frame(left_frame)
-        btn_frame.pack(fill="x", pady=10)
-        
-        self.annotate_btn = ttk.Button(btn_frame, text="Annotate Query 🔍", command=self.on_annotate)
-        self.annotate_btn.pack(pady=10)
+        tree_shell = tk.Frame(vp, bg=SURFACE)
+        vp.add(tree_shell, weight=3)
+        tk.Label(tree_shell, text="Execution Plan Tree",
+                 bg=SURFACE, fg=TEXT, font=FONT_B).pack(anchor="w", padx=PAD, pady=(PAD, GAP))
 
-        ttk.Label(left_frame, text="Query Analysis & Annotations:", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(10, 5))
-        
-        # Left Notebook (Bottom) - Only AQP Analysis
-        self.left_notebook = ttk.Notebook(left_frame)
-        self.left_notebook.pack(fill="both", expand=True)
-
-        # Tab 1: AQP Cost Analysis
-        self.aqp_tab = ttk.Frame(self.left_notebook)
-        self.left_notebook.add(self.aqp_tab, text=" AQP Analysis & Comparisons ⚖️ ")
-        self.aqp_text = tk.Text(self.aqp_tab, font=("Segoe UI", 10), bg="#f8f9fa", state="disabled")
-        self.aqp_text.pack(fill="both", expand=True)
-
-        # We keep self.result_text as a hidden/dummy for compatibility with project.py if needed,
-        # but we won't show it in a tab.
-        self.result_text = tk.Text(self, state="disabled") 
-
-        # Right Frame: QEP Views & Results
-        # Right Frame: QEP Views & Results
-        right_frame = ttk.Frame(main_paned)
-        main_paned.add(right_frame, weight=1)
-
-        self.notebook = ttk.Notebook(right_frame)
-        self.notebook.pack(fill="both", expand=True)
-
-        # Tab 1: Results & Stats
-        self.results_tab = ttk.Frame(self.notebook)
-        self.notebook.add(self.results_tab, text=" Results & Stats 🚀 ")
-        
-        results_main = ttk.PanedWindow(self.results_tab, orient="vertical")
-        results_main.pack(fill="both", expand=True, padx=5, pady=5)
-        
-        stats_frame = ttk.LabelFrame(results_main, text="Performance Statistics")
-        results_main.add(stats_frame, weight=1)
-        self.stats_text = tk.Text(stats_frame, height=4, font=("Consolas", 10), state="disabled", bg="#f1f8e9")
-        self.stats_text.pack(fill="both", expand=True, padx=5, pady=5)
-        
-        data_frame = ttk.LabelFrame(results_main, text="Query Results (Data)")
-        results_main.add(data_frame, weight=3)
-        data_container = ttk.Frame(data_frame)
-        data_container.pack(fill="both", expand=True)
-        self.data_tree = ttk.Treeview(data_container, selectmode="browse")
-        vsb_data = ttk.Scrollbar(data_container, orient="vertical", command=self.data_tree.yview)
-        hsb_data = ttk.Scrollbar(data_container, orient="horizontal", command=self.data_tree.xview)
-        self.data_tree.configure(yscrollcommand=vsb_data.set, xscrollcommand=hsb_data.set)
-        vsb_data.pack(side="right", fill="y")
-        hsb_data.pack(side="bottom", fill="x")
-        self.data_tree.pack(side="left", fill="both", expand=True)
-
-        # Tab 2: Step-by-Step Analysis
-        self.step_tab = ttk.Frame(self.notebook)
-        self.notebook.add(self.step_tab, text=" Step-by-Step 🚶 ")
-        self.step_text = tk.Text(self.step_tab, font=("Segoe UI", 10), bg="#ffffff", state="disabled")
-        self.step_text.pack(fill="both", expand=True, padx=5, pady=5)
-
-        # Tab 3: Tabular View
-        self.tree_tab = ttk.Frame(self.notebook)
-        self.notebook.add(self.tree_tab, text=" Tabular View 📊 ")
-
-        tree_main = ttk.PanedWindow(self.tree_tab, orient="vertical")
-        tree_main.pack(fill="both", expand=True, padx=5, pady=5)
-
-        # Tab 3 Top: tree table
-        tree_frame = ttk.LabelFrame(tree_main, text="Plan Tree")
-        tree_main.add(tree_frame, weight=3)
-
-        tree_container = ttk.Frame(tree_frame)
-        tree_container.pack(fill="both", expand=True)
-
-        self.qep_tree = ttk.Treeview(tree_container, columns=("cost", "rows"), selectmode="browse")
-        self.qep_tree.heading("#0", text="Operation", anchor="w")
-        self.qep_tree.heading("cost", text="Total Cost", anchor="w")
-        self.qep_tree.heading("rows", text="Est. Rows", anchor="w")
-        self.qep_tree.column("#0", stretch=tk.YES, minwidth=250)
-        self.qep_tree.column("cost", stretch=tk.NO, width=120)
-        self.qep_tree.column("rows", stretch=tk.NO, width=100)
-
-        self.qep_tree.tag_configure('scan', background='#e8f5e9')
-        self.qep_tree.tag_configure('join', background='#e3f2fd')
-        self.qep_tree.tag_configure('sort', background='#fff3e0')
-        self.qep_tree.tag_configure('agg', background='#f3e5f5')
-
-        vsb_tree = ttk.Scrollbar(tree_container, orient="vertical", command=self.qep_tree.yview)
-        hsb_tree = ttk.Scrollbar(tree_container, orient="horizontal", command=self.qep_tree.xview)
-        self.qep_tree.configure(yscrollcommand=vsb_tree.set, xscrollcommand=hsb_tree.set)
-        vsb_tree.pack(side="right", fill="y")
-        hsb_tree.pack(side="bottom", fill="x")
-        self.qep_tree.pack(side="left", fill="both", expand=True)
+        tf = tk.Frame(tree_shell, bg=SURFACE)
+        tf.pack(fill="both", expand=True, padx=PAD, pady=(0, PAD))
+        self.qep_tree = ttk.Treeview(tf, columns=("cost","rows"), selectmode="browse")
+        self.qep_tree.heading("#0",   text="Operation")
+        self.qep_tree.heading("cost", text="Total Cost")
+        self.qep_tree.heading("rows", text="Est. Rows")
+        self.qep_tree.column("#0",   minwidth=160)
+        self.qep_tree.column("cost", width=120, anchor="e")
+        self.qep_tree.column("rows", width=120, anchor="e")
+        vsb = ttk.Scrollbar(tf, command=self.qep_tree.yview)
+        self.qep_tree.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        self.qep_tree.pack(fill="both", expand=True)
         self.qep_tree.bind("<<TreeviewSelect>>", self.on_tree_select)
 
-        # Tab 3 Bottom: node details for tabular view
-        tree_details_frame = ttk.LabelFrame(tree_main, text="Node Details")
-        tree_main.add(tree_details_frame, weight=2)
+        self.tree_det = self._detail_block(vp)
 
-        self.tree_details_text = tk.Text(
-            tree_details_frame,
-            font=("Consolas", 10),
-            bg="#fcfcfc",
-            state="disabled",
-            wrap="word"
-        )
-        self.tree_details_text.pack(fill="both", expand=True, padx=5, pady=5)
+    # ── Graphical View ────────────────────────────────────────────────────
+    def _tab_graph(self, nb):
+        f = tk.Frame(nb, bg=BG)
+        nb.add(f, text="  Graphical View 🌿  ")
+        vp = ttk.PanedWindow(f, orient=tk.VERTICAL)
+        vp.pack(fill="both", expand=True, padx=PAD, pady=PAD)
 
-        # Tab 4: Graphical View
-        self.graph_tab = ttk.Frame(self.notebook)
-        self.notebook.add(self.graph_tab, text=" Graphical View 🌿 ")
+        cvs_shell = tk.Frame(vp, bg=SURFACE)
+        vp.add(cvs_shell, weight=3)
 
-        graph_main = ttk.PanedWindow(self.graph_tab, orient="vertical")
-        graph_main.pack(fill="both", expand=True, padx=5, pady=5)
+        zbar = tk.Frame(cvs_shell, bg=SURFACE)
+        zbar.pack(fill="x", padx=PAD, pady=(PAD, 4))
+        tk.Label(zbar, text="Zoom", bg=SURFACE, fg=SUBTEXT, font=FONT_SM).pack(side="left")
+        self.zoom_slider = ttk.Scale(zbar, from_=0.3, to=1.5,
+                                     orient="horizontal", command=self.on_zoom)
+        self.zoom_slider.set(1.0)
+        self.zoom_slider.pack(side="left", fill="x", expand=True, padx=GAP)
 
-        # Tab 4 Top: graph area
-        graph_top_frame = ttk.LabelFrame(graph_main, text="Graph View")
-        graph_main.add(graph_top_frame, weight=3)
+        cvs_wrap = tk.Frame(cvs_shell, bg=SURFACE2)
+        cvs_wrap.pack(fill="both", expand=True, padx=PAD, pady=(0, PAD))
+        self.canvas = tk.Canvas(cvs_wrap, bg=SURFACE2, highlightthickness=0)
+        vsb = ttk.Scrollbar(cvs_wrap, orient="vertical",   command=self.canvas.yview)
+        hsb = ttk.Scrollbar(cvs_wrap, orient="horizontal", command=self.canvas.xview)
+        self.canvas.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        hsb.pack(side="bottom", fill="x")
+        vsb.pack(side="right",  fill="y")
+        self.canvas.pack(fill="both", expand=True)
+        self.tooltip_lbl = tk.Label(
+            self.canvas, text="", bg=TEXT, fg="#fff",
+            font=FONT_SM, padx=10, pady=6, relief="flat")
 
-        zoom_frame = ttk.Frame(graph_top_frame)
-        zoom_frame.pack(fill="x", padx=5, pady=(5, 0))
+        self.graph_det = self._detail_block(vp)
 
-        ttk.Label(zoom_frame, text="Zoom:").pack(side="left", padx=(0, 8))
-        self.zoom_var = tk.DoubleVar(value=1.0)
-        self.zoom_slider = ttk.Scale(
-            zoom_frame,
-            from_=0.1,
-            to=1,
-            orient="horizontal",
-            variable=self.zoom_var,
-            command=self.on_zoom_slider
-        )
-        self.zoom_slider.pack(side="left", fill="x", expand=True)
-        self.zoom_label = ttk.Label(zoom_frame, text="100%")
-        self.zoom_label.pack(side="left", padx=(8, 0))
+    def _detail_block(self, vp):
+        frame = tk.Frame(vp, bg=SURFACE)
+        vp.add(frame, weight=2)
+        tk.Label(frame, text="Node Details",
+                 bg=SURFACE, fg=TEXT, font=FONT_B).pack(anchor="w", padx=PAD, pady=(PAD, GAP))
+        txt = tk.Text(frame, font=FONT_MONO, bg=SURFACE2, fg=TEXT,
+                      relief="flat", bd=0, wrap="word",
+                      padx=PAD, pady=GAP, state="disabled",
+                      insertbackground=ACCENT, selectbackground=ACCENT_LT)
+        vsb = ttk.Scrollbar(frame, command=txt.yview)
+        txt.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        txt.pack(fill="both", expand=True, padx=(PAD, 0), pady=(0, PAD))
+        self._configure_detail_tags(txt)
+        return txt
 
-        self.canvas_container = ttk.Frame(graph_top_frame)
-        self.canvas_container.pack(fill="both", expand=True)
+    def _configure_detail_tags(self, txt):
+        txt.tag_configure("step", font=("Segoe UI", 10, "bold"), foreground=ACCENT, spacing1=8, spacing3=2)
+        txt.tag_configure("summary", font=("Segoe UI", 10, "bold"), foreground="#2563eb", spacing1=4, spacing3=1)
+        txt.tag_configure("plain", font=FONT_MONO, foreground=TEXT)
+        txt.tag_configure("mech", font=("Segoe UI", 10, "italic"), foreground="#475569", spacing1=1)
+        txt.tag_configure("rat", font=("Consolas", 10), foreground="#ca8a04", spacing1=1)
+        txt.tag_configure("metrics", font=("Segoe UI", 9, "bold"), foreground="#be185d", spacing1=2)
+        txt.tag_configure("math_toggle", font=("Segoe UI", 9, "bold", "underline"), foreground=ACCENT, spacing1=4)
+        txt.tag_configure("math_block", font=("Consolas", 9), foreground="#475569", spacing1=0)
+    def _refresh_report_if_data(self):
+        if hasattr(self, '_last_res'):
+            self._fill_report(self._last_res)
 
-        self.canvas = tk.Canvas(self.canvas_container, bg="white", highlightthickness=0)
-        self.vsb_canvas = ttk.Scrollbar(self.canvas_container, orient="vertical", command=self.canvas.yview)
-        self.hsb_canvas = ttk.Scrollbar(self.canvas_container, orient="horizontal", command=self.canvas.xview)
-        self.canvas.configure(yscrollcommand=self.vsb_canvas.set, xscrollcommand=self.hsb_canvas.set)
+    def toggle_step_math(self, i, anchor_y=None):
+        tag = f"math_toggle_{i}"
+        pre_ranges = self.report_text.tag_ranges(tag)
+        pre_anchor_idx = str(pre_ranges[0]) if pre_ranges else None
+        pre_top_idx = self.report_text.index("@0,0")
+        pre_offset = 0
+        try:
+            if pre_anchor_idx:
+                pre_offset = int(self.report_text.count(pre_top_idx, pre_anchor_idx, "displaylines")[0])
+        except Exception:
+            pre_offset = 0
 
-        self.vsb_canvas.pack(side="right", fill="y")
-        self.hsb_canvas.pack(side="bottom", fill="x")
-        self.canvas.pack(side="left", fill="both", expand=True)
+        if i in self.expanded_steps:
+            self.expanded_steps.remove(i)
+        else:
+            self.expanded_steps.add(i)
+        self._refresh_report_if_data()
+        self.report_text.update_idletasks()
 
-        self.zoom_scale = 1.0
-
-        # Tab 4 Bottom: node details for graph view
-        graph_details_frame = ttk.LabelFrame(graph_main, text="Node Details")
-        graph_main.add(graph_details_frame, weight=2)
-
-        self.graph_details_text = tk.Text(
-            graph_details_frame,
-            font=("Consolas", 10),
-            bg="#fcfcfc",
-            state="disabled",
-            wrap="word"
-        )
-        self.graph_details_text.pack(fill="both", expand=True, padx=5, pady=5)
-
-        print("[UI] Initialized all tabs with final layout.")
-
-    def on_annotate(self):
-        query = self.query_text.get("1.0", "end").strip()
-        if not query:
-            messagebox.showwarning("Input Error", "Please enter a SQL query.")
+        ranges = self.report_text.tag_ranges(tag)
+        if not ranges:
             return
+        anchor_idx = str(ranges[0])
+        try:
+            post_top_idx = self.report_text.index("@0,0")
+            post_offset = int(self.report_text.count(post_top_idx, anchor_idx, "displaylines")[0])
+            delta = post_offset - pre_offset
+            if delta != 0:
+                self.report_text.yview_scroll(delta, "units")
+            self.report_text.update_idletasks()
+        except Exception:
+            # Fallback for unexpected index parsing edge cases.
+            self.report_text.see(anchor_idx)
+            self.report_text.update_idletasks()
 
-        print(f"\n[UI] 'Annotate Query' clicked. Query length: {len(query)} characters.")
-        db_params = {
-            "join_filter": self.join_filter_var.get(),
-            "scan_filter": self.scan_filter_var.get(),
-        }
+    def _on_math_toggle_click(self, event, idx):
+        self.toggle_step_math(idx, anchor_y=event.y)
+        # Stop Text widget default click behavior (cursor/view adjustments).
+        return "break"
 
-        # Reset all result views
-        for text_widget in [self.result_text, self.stats_text, self.step_text, self.aqp_text]:
-            text_widget.config(state="normal")
-            text_widget.delete("1.0", "end")
-            text_widget.insert("end", "Analyzing...")
-            text_widget.config(state="disabled")
+    # ──────────────────────────────────────────────────────────────────────────
+    #  DATA & EVENTS
+    # ──────────────────────────────────────────────────────────────────────────
+    def on_annotate(self):
+        q = self.query_text.get("1.0","end").strip()
+        if not q: return
+        self._clear_all()
+        self.run_annotation_cb(
+            q,
+            {"join_filter": self.join_var.get(), "scan_filter": self.scan_var.get()},
+            self.update_result)
+
+    def update_result(self, error, res, qep_json, node_details, data, stats):
+        if error:
+            err_l = error.lower()
+            if error == "constraint_bypass":
+                msg = (
+                    "⚠️  Query cannot be executed with the selected filter constraints.\n\n"
+                    "PostgreSQL's optimizer bypassed your requested plan method.\n"
+                    "This happens when:\n"
+                    "  • No index exists on the join/filter columns\n"
+                    "  • The requested method is incompatible with this query shape\n\n"
+                    "Try setting the filter back to 'All' to see the optimal plan."
+                )
+                self.report_text.config(state="normal")
+                self.report_text.delete("1.0", "end")
+                self.report_text.insert("end", msg, "audit")
+                self.report_text.config(state="disabled")
+            elif ("syntax error" in err_l or "parse error" in err_l or
+                  "does not exist" in err_l or "undefined" in err_l or
+                  "invalid input syntax" in err_l or "operator does not exist" in err_l or
+                  "relation" in err_l and "does not exist" in err_l or
+                  "column" in err_l and "does not exist" in err_l):
+                friendly = (
+                    "⚠️  SQL query error.\n\n"
+                    "PostgreSQL could not execute the query text as written.\n"
+                    "Please verify syntax, table/column names, aliases, and data types.\n\n"
+                    f"Details: {error}"
+                )
+                self.report_text.config(state="normal")
+                self.report_text.delete("1.0", "end")
+                self.report_text.insert("end", friendly, "audit")
+                self.report_text.config(state="disabled")
+            elif "QEP Error" in error:
+                if "could not devise a query plan" in err_l or "enable_" in err_l or "constraint" in err_l:
+                    friendly = (
+                        "⚠️  Query execution not possible with the selected filter settings.\n\n"
+                        "PostgreSQL cannot satisfy ALL the chosen join/scan constraints for this query.\n"
+                        "Try relaxing the filter to 'All' or choosing a compatible method."
+                    )
+                else:
+                    friendly = (
+                        "⚠️  SQL query error.\n\n"
+                        "PostgreSQL could not execute the query text as written.\n"
+                        "Please verify syntax, table/column names, aliases, and data types.\n\n"
+                        f"Details: {error}"
+                    )
+                self.report_text.config(state="normal")
+                self.report_text.delete("1.0", "end")
+                self.report_text.insert("end", friendly, "audit")
+                self.report_text.config(state="disabled")
+            elif "could not" in err_l:
+                friendly = (
+                    "⚠️  Query execution not possible with the selected filter settings.\n\n"
+                    "PostgreSQL cannot satisfy ALL the chosen join/scan constraints for this query.\n"
+                    "Try relaxing the filter to 'All' or choosing a compatible method."
+                )
+                self.report_text.config(state="normal")
+                self.report_text.delete("1.0", "end")
+                self.report_text.insert("end", friendly, "audit")
+                self.report_text.config(state="disabled")
+            else:
+                messagebox.showerror("Error", error)
+            return
         
-        self.update_idletasks()
+        self._last_res = res  # CACHE FOR TOGGLE
+        self.expanded_steps = set() # Reset on new query
+        self.node_details_map = node_details or {}
+
+        self._fill_report(res)
+        if qep_json:
+            plan = qep_json[0]["Plan"]
+            self._fill_tree("", plan)
+            self._fill_graph(plan, 1100, 60, 600)
+            self.canvas.config(scrollregion=self.canvas.bbox("all"))
+        if data:
+            self._fill_data(data)
+        if stats:
+            self._fill_perf(stats, qep_json)
+        self._sync_det("Select any plan node to display its cost derivation here.")
+
+    # ── Report: only step-by-step, no SQL repeat, no audit ──────────────
+    def _fill_report(self, res):
+        t = self.report_text
+        t.config(state="normal"); t.delete("1.0","end")
+        summary = res.get("summary", [])
+        if summary:
+            query_sketch = ""
+            comment_lines = []
+            access_parts = []
+            join_parts = []
+            for line in summary:
+                if line.startswith("Query Sketch: "):
+                    query_sketch = line[len("Query Sketch: "):]
+                elif line.startswith("Execution Flow: "):
+                    comment_lines.append(f"- {line}")
+                elif line.startswith("Access: "):
+                    payload = line[len("Access: "):]
+                    access_parts = [p.strip().rstrip(".") for p in payload.split(". ") if p.strip()]
+                elif line.startswith("Join: "):
+                    payload = line[len("Join: "):]
+                    join_parts = [p.strip().rstrip(".") for p in payload.split(". ") if p.strip()]
+                else:
+                    comment_lines.append(f"- {line}")
+
+            t.insert("end", "[ SUMMARY ]\n", ("summary", "center"))
+            # Start code-block styling before the inline query label.
+            code_start = t.index("end")
+            t.insert("end", "Inline Query\n", "inline_query_heading")
+            block_lines = []
+            if query_sketch:
+                line = f"{query_sketch}\n"
+                t.insert("end", line, "summary_query")
+                block_lines.append(line.rstrip("\n"))
+            t.insert("end", "/*\n", "summary_query")
+            block_lines.append("/*")
+            t.insert("end", "Query Summary:\n", "summary_query")
+            block_lines.append("Query Summary:")
+            for c in comment_lines:
+                if c.startswith("- Tables: ") or c.startswith("- Filters: ") or c.startswith("- Execution Flow: "):
+                    t.insert("end", f"{c}\n", "summary_query")
+                    block_lines.append(c)
+            if access_parts:
+                t.insert("end", "- Access:\n", "summary_query")
+                block_lines.append("- Access:")
+                for p in access_parts:
+                    t.insert("end", f"  - {p}.\n", "summary_query")
+                    block_lines.append(f"  - {p}.")
+            if join_parts:
+                t.insert("end", "- Join:\n", "summary_query")
+                block_lines.append("- Join:")
+                for p in join_parts:
+                    t.insert("end", f"  - {p}.\n", "summary_query")
+                    block_lines.append(f"  - {p}.")
+            t.insert("end", "*/\n", "summary_query")
+            block_lines.append("*/")
+            self._latest_summary_block = "\n".join(block_lines)
+            code_end = t.index("end-1c")
+            t.tag_add("code_block", code_start, code_end)
+            t.insert("end", "\u2500"*48 + "\n", "plain")
+            t.insert("end", "[ DETAILED FLOW ]\n", ("summary", "center"))
         
+        for i, step in enumerate(res.get("steps", [])):
+            # Step Heading
+            t.insert("end", f"{step['title']}\n", "step")
+            
+            # 1. LOGIC
+            t.insert("end", "[ LOGIC ]\n", "summary")
+            t.insert("end", step.get("logic", "N/A") + "\n", "plain")
+            
+            # 2. MECHANISM
+            t.insert("end", "[ MECHANISM ]\n", "summary")
+            mech_start = t.index("end-1c")
+            t.insert("end", step.get("mechanism", "N/A") + "\n", "mech")
+            mech_end = t.index("end-1c")
+            self._highlight_report_terms(mech_start, mech_end)
+
+            # 3. PLANNER RATIONALE (Always visible summary)
+            if step.get("rationale"):
+                t.insert("end", "[ PLANNER RATIONALE ]\n", "summary")
+                rat_start = t.index("end-1c")
+                t.insert("end", step["rationale"] + "\n", "rat")
+                rat_end = t.index("end-1c")
+                self._highlight_report_terms(rat_start, rat_end)
+
+            # 4. METRICS
+            t.insert("end", "[ METRICS ]\n", "summary")
+            t.insert("end", step.get("metrics", "N/A") + "\n", "metrics")
+            
+            # 5. MATHEMATICAL DERIVATION (Toggleable)
+            if step.get("math"):
+                is_expanded = i in self.expanded_steps
+                lbl = "[ Hide Cost Explanation \u25b4 ]" if is_expanded else "[ See Cost Explanation \u25be ]"
+                tag = f"math_toggle_{i}"
+                
+                t.insert("end", f"{lbl}\n", ("math_toggle", tag))
+                
+                if is_expanded:
+                    t.insert("end", step["math"] + "\n", "math_block")
+                
+            t.insert("end", "\u2500"*48 + "\n", "plain")
+
+        recs = res.get("recommendations", [])
+        t.insert("end", "[ RECOMMENDED FIXES ]\n", ("summary", "center"))
+        if recs:
+            for r in recs:
+                t.insert("end", f"- {r}\n", "summary_item")
+                if r.startswith("🛠 Fix"):
+                    t.insert("end", "\n", "plain")
+        else:
+            t.insert("end", "- No fixes for now.\n", "summary_item")
+        t.insert("end", "\u2500"*48 + "\n", "plain")
+
+        self._bind_toggles(res)
+        t.config(state="disabled")
+
+    def _highlight_report_terms(self, start_idx, end_idx):
+        txt = self.report_text
+        patterns = [
+            r"\m[a-z]_[a-z0-9_]+\M",  # key-like identifiers: l_orderkey
+            r"\mLIMIT\M",
+            r"\mTop-N\M",
+            r"\mwork_mem\M",
+            r"\mGroupAggregate\M",
+            r"\mHash Join\M",
+            r"\mNested Loop\M",
+            r"\mMerge Join\M",
+        ]
+        for p in patterns:
+            pos = start_idx
+            while True:
+                match = txt.search(p, pos, stopindex=end_idx, regexp=True)
+                if not match:
+                    break
+                count = tk.IntVar()
+                txt.search(p, match, stopindex=end_idx, regexp=True, count=count)
+                length = max(1, count.get())
+                txt.tag_add("highlight", match, f"{match}+{length}c")
+                pos = f"{match}+{length}c"
+
+    def _bind_toggles(self, res):
+        for i, _ in enumerate(res.get("steps", [])):
+            tag = f"math_toggle_{i}"
+            # Capture i and block default Text click behavior.
+            self.report_text.tag_bind(tag, "<Button-1>", lambda e, idx=i: self._on_math_toggle_click(e, idx))
+            self.report_text.tag_bind(tag, "<Enter>", lambda e, t=tag: self.report_text.tag_config(t, foreground="#1e40af"))
+            self.report_text.tag_bind(tag, "<Leave>", lambda e, t=tag: self.report_text.tag_config(t, foreground=ACCENT))
+
+    # ── Tree ──────────────────────────────────────────────────────────────
+    def _fill_tree(self, parent, node):
+        ntype = node.get("Node Type","?")
+        item = self.qep_tree.insert(parent, "end",
+                   text=f"  {ntype}",
+                   values=(f"  {node.get('Total Cost',0):.2f}",
+                           f"  {node.get('Plan Rows',0):,}"),
+                   open=True)
+        self.tree_item_to_node[item] = node.get("_ui_node_id")
+        for c in node.get("Plans",[]): self._fill_tree(item, c)
+
+    # ── Graph ─────────────────────────────────────────────────────────────
+    def _fill_graph(self, node, x, y, dx):
+        nid   = node.get("_ui_node_id","")
+        ntype = node.get("Node Type","Op")
+        if   "Scan" in ntype:                         fill, bd = C_SCAN
+        elif "Join" in ntype or ntype=="Nested Loop": fill, bd = C_JOIN
+        else:                                          fill, bd = C_OTHER
+
+        W, H = 100, 34
+        # shadow
+        self.canvas.create_rectangle(
+            x-W+3, y-H+4, x+W+3, y+H+4,
+            fill="#c8cce0", outline="", tags=(nid,))
+        # card
+        self.canvas.create_rectangle(
+            x-W, y-H, x+W, y+H,
+            fill=fill, outline=bd, width=2, tags=(nid, "node"))
+        # title — clip long names to fit the card
+        short = ntype if len(ntype) <= 14 else ntype[:13] + "…"
+        self.canvas.create_text(
+            x, y-10, text=short,
+            font=("Segoe UI", 9, "bold"), fill=TEXT, tags=(nid,"node"))
+        # cost hint
+        self.canvas.create_text(
+            x, y+10, text=f"cost {node.get('Total Cost',0):.1f}",
+            font=("Segoe UI", 7), fill=SUBTEXT, tags=(nid,"node"))
+
+        self.canvas.tag_bind(nid, "<Enter>",    lambda e, n=node: self._show_tip(e, n))
+        self.canvas.tag_bind(nid, "<Leave>",    lambda e: self.tooltip_lbl.place_forget())
+        self.canvas.tag_bind(nid, "<Button-1>", lambda e, n=nid: self._select_node(n))
+
+        plans = node.get("Plans",[])
+        for i, ch in enumerate(plans):
+            cx = x - (len(plans)-1)*dx/2 + i*dx
+            cy = y + 125
+            self.canvas.create_line(
+                x, y+H, cx, cy-H,
+                arrow="last", fill="#aab0cc", width=1.5, smooth=True)
+            # floor at 230 so two 200-px-wide nodes can never overlap
+            self._fill_graph(ch, cx, cy, max(dx / 1.9, 230))
+
+    def _show_tip(self, event, node):
+        self.tooltip_lbl.config(
+            text=f"{node.get('Node Type')}  ·  cost {node.get('Total Cost',0):.2f}"
+                 f"  ·  rows {node.get('Plan Rows'):,}"
+                 f"\nRelation: {node.get('Relation Name','—')}")
+        self.tooltip_lbl.place(x=event.x+14, y=event.y+14)
+
+    # ── Data (5 rows, fixed-width columns → horizontal scroll) ────────────
+    def _fill_data(self, data):
+        cols, rows = data
+        self.data_tree["columns"] = cols
+        self.data_tree["show"]    = "headings"
+        for c in cols:
+            self.data_tree.heading(c, text=c.upper())
+            self.data_tree.column(c, width=130, minwidth=80, stretch=False, anchor="w")
+        for i, r in enumerate(rows[:20]):
+            self.data_tree.insert("","end", values=r,
+                                  tags=("alt",) if i%2 else ())
+        self.data_tree.tag_configure("alt", background=SURFACE2)
+
+    # ── Performance pane ──────
+    def _fill_perf(self, stats, qep_json):
+        # stats_res is the raw output of EXPLAIN (ANALYZE, FORMAT JSON)
+        # it is a list of dicts; Planning Time and Execution Time are at the root
+        try:
+            s = stats[0] if stats and isinstance(stats, list) else (stats if stats else {})
+            pt = s.get("Planning Time",  "—")
+            et = s.get("Execution Time", "—")
+        except Exception:
+            pt = et = "—"
+
+        tc = qep_json[0]["Plan"].get("Total Cost", None) if qep_json else None
+
+        self._perf_labels["Planning Time"].config(
+            text=f"{pt:.3f} ms" if isinstance(pt, (int, float)) else "—")
+        self._perf_labels["Execution Time"].config(
+            text=f"{et:.3f} ms" if isinstance(et, (int, float)) else "—")
+        self._perf_labels["Total Cost"].config(
+            text=f"{tc:.2f} cost units" if isinstance(tc, float) else "—")
+
+    # ── Node selection sync ───────────────────────────────────────────────
+    def _select_node(self, node_id):
+        d = self.node_details_map.get(node_id,
+            "No mathematical derivation for this intermediate operator.")
+        for w in (self.tree_det, self.graph_det):
+            w.config(state="normal"); w.delete("1.0","end")
+
+            lines = d.split("\n")
+            step_title = lines[0] if lines else "Step"
+            logic = mechanism = rationale = metrics = math = ""
+            section = None
+            for line in lines[1:]:
+                s = line.strip()
+                if s == "[ LOGIC ]":
+                    section = "logic"; continue
+                if s == "[ MECHANISM ]":
+                    section = "mechanism"; continue
+                if s == "[ PLANNER RATIONALE ]":
+                    section = "rationale"; continue
+                if s == "[ METRICS ]":
+                    section = "metrics"; continue
+                if s == "[ MATHEMATICAL DERIVATION ]":
+                    section = "math"; continue
+                if section == "logic": logic += line + "\n"
+                elif section == "mechanism": mechanism += line + "\n"
+                elif section == "rationale": rationale += line + "\n"
+                elif section == "metrics": metrics += line + "\n"
+                elif section == "math": math += line + "\n"
+
+            w.insert("end", step_title + "\n", "step")
+            w.insert("end", "[ LOGIC ]\n", "summary")
+            w.insert("end", logic.strip() + "\n", "plain")
+            w.insert("end", "[ MECHANISM ]\n", "summary")
+            w.insert("end", mechanism.strip() + "\n", "mech")
+            if rationale.strip():
+                w.insert("end", "[ PLANNER RATIONALE ]\n", "summary")
+                w.insert("end", rationale.strip() + "\n", "rat")
+            if metrics.strip():
+                w.insert("end", "[ METRICS ]\n", "summary")
+                w.insert("end", metrics.strip() + "\n", "metrics")
+            if math.strip():
+                expanded = self.detail_math_expanded.get(node_id, False)
+                lbl = "[ Hide Cost Explanation ▴ ]" if expanded else "[ See Cost Explanation ▾ ]"
+                tag = f"detail_math_toggle_{node_id}"
+                w.insert("end", lbl + "\n", ("math_toggle", tag))
+                if expanded:
+                    w.insert("end", math.strip() + "\n", "math_block")
+                w.tag_bind(tag, "<Button-1>", lambda e, nid=node_id: self._toggle_detail_math(nid))
+                w.tag_bind(tag, "<Enter>", lambda e, t=tag, wid=w: wid.tag_config(t, foreground="#1e40af"))
+                w.tag_bind(tag, "<Leave>", lambda e, t=tag, wid=w: wid.tag_config(t, foreground=ACCENT))
+            w.config(state="disabled")
+
+    def _toggle_detail_math(self, node_id):
+        self.detail_math_expanded[node_id] = not self.detail_math_expanded.get(node_id, False)
+        self._select_node(node_id)
+
+    def on_tree_select(self, _):
+        sel = self.qep_tree.selection()
+        if sel:
+            nid = self.tree_item_to_node.get(sel[0])
+            if nid: self._select_node(nid)
+
+    def _sync_det(self, msg):
+        for w in (self.tree_det, self.graph_det):
+            w.config(state="normal"); w.delete("1.0","end")
+            w.insert("end", msg); w.config(state="disabled")
+
+    # ── Zoom ──────────────────────────────────────────────────────────────
+    def on_zoom(self, val):
+        if not hasattr(self,"canvas"): return
+        s = float(val)/self.zoom_scale
+        self.canvas.scale("all", 0, 0, s, s)
+        self.zoom_scale = float(val)
+        self.canvas.config(scrollregion=self.canvas.bbox("all"))
+
+    # ── Clear ─────────────────────────────────────────────────────────────
+    def _clear_all(self):
+        self.report_text.config(state="normal")
+        self.report_text.delete("1.0","end")
+        self.report_text.config(state="disabled")
         self.qep_tree.delete(*self.qep_tree.get_children())
         self.data_tree.delete(*self.data_tree.get_children())
         self.canvas.delete("all")
-        self.tree_item_to_node_id = {}
-        self.node_details_map = {}
-        self.reset_all_details_text("Select a node from the graph or table to view details.")
-        
-        self.run_annotation_cb(query, db_params, self.update_result)
-    
-    def show_details_text(self, text):
-        current_tab = self.notebook.select()
-
-        target_widget = None
-        if current_tab == str(self.tree_tab):
-            target_widget = self.tree_details_text
-        elif current_tab == str(self.graph_tab):
-            target_widget = self.graph_details_text
-        else:
-            target_widget = self.tree_details_text  # safe default
-
-        target_widget.config(state="normal")
-        target_widget.delete("1.0", "end")
-        target_widget.insert("end", text)
-        target_widget.config(state="disabled")
-    
-    def reset_all_details_text(self, text="Select a node from the graph or table to view details."):
-        for widget in (self.tree_details_text, self.graph_details_text):
-            widget.config(state="normal")
-            widget.delete("1.0", "end")
-            widget.insert("end", text)
-            widget.config(state="disabled")
-
-
-    def show_node_details(self, node_id):
-        details = self.node_details_map.get(node_id, "No details available for this node.")
-        self.show_details_text(details)
-
-
-    def on_tree_select(self, event):
-        selection = self.qep_tree.selection()
-        if not selection:
-            return
-
-        item_id = selection[0]
-        node_id = self.tree_item_to_node_id.get(item_id)
-        if node_id:
-            self.show_node_details(node_id)
-
-    def update_result(self, error, annotation_result, qep_json, node_details_map, data_res, stats_res):
-        if error:
-            print(f"[UI] Error: {error}")
-            messagebox.showerror("Error", error)
-            return
-
-        self.node_details_map = node_details_map or {}
-
-        # 1. Update Annotation Tabs
-        if isinstance(annotation_result, dict):
-            warnings = annotation_result.get("warnings", [])
-            warning_block = ""
-            if warnings:
-                warning_block = "Planner Warnings:\n" + "\n".join([f"- {msg}" for msg in warnings]) + "\n\n"
-
-            self.step_text.config(state="normal")
-            self.step_text.delete("1.0", "end")
-            self.step_text.insert("end", warning_block + annotation_result.get("step_by_step", ""))
-            self.step_text.config(state="disabled")
-
-            self.aqp_text.config(state="normal")
-            self.aqp_text.delete("1.0", "end")
-            self.aqp_text.insert("end", warning_block + annotation_result.get("aqp_analysis", ""))
-            self.aqp_text.config(state="disabled")
-
-            self.result_text.config(state="normal")
-            self.result_text.delete("1.0", "end")
-            full_anno = f"{annotation_result.get('query')}\n\n--- STEP-BY-STEP OVERVIEW ---\n{annotation_result.get('step_by_step')}"
-            self.result_text.insert("end", full_anno)
-            self.result_text.config(state="disabled")
-        else:
-            self.result_text.config(state="normal")
-            self.result_text.delete("1.0", "end")
-            self.result_text.insert("end", str(annotation_result))
-            self.result_text.config(state="disabled")
-
-        # 2. Update Plan Tree & Graph
-        if qep_json:
-            plan = qep_json[0]['Plan']
-            self.populate_tree("", plan)
-            self.draw_graph(plan)
-
-        # 3. Update Stats
-        if stats_res:
-            self.stats_text.config(state="normal")
-            self.stats_text.delete("1.0", "end")
-            p_time = stats_res[0].get('Planning Time', 'N/A')
-            e_time = stats_res[0].get('Execution Time', 'N/A')
-            self.stats_text.insert("end", f"Planning Time: {p_time} ms\nExecution Time: {e_time} ms\n")
-            self.stats_text.config(state="disabled")
-
-        # 4. Update Data Results
-        if data_res:
-            cols, rows = data_res
-            self.data_tree["columns"] = cols
-            self.data_tree["show"] = "headings"
-            for col in cols:
-                self.data_tree.heading(col, text=col)
-                self.data_tree.column(col, width=150, stretch=tk.NO, anchor="w")
-            for row in rows[:100]:
-                self.data_tree.insert("", "end", values=row)
-            if len(rows) > 100:
-                print(f"[UI] Truncated {len(rows)-100} rows in results view.")
-
-        self.reset_all_details_text("Select a node from the graph or table to view details.")
-        print("[UI] Full results updated successfully.")
-
-    def populate_tree(self, parent, node):
-        node_type = node.get('Node Type', 'Unknown')
-        total_cost = f"{node.get('Total Cost', 0):.2f}"
-        rows = f"{node.get('Plan Rows', 0):,}"
-        ui_node_id = node.get("_ui_node_id")
-
-        display_text = node_type
-        if node_type in ("Seq Scan", "Index Scan") and node.get("Relation Name"):
-            display_text += f" on {node['Relation Name']}"
-
-        tag = ''
-        if 'Scan' in node_type:
-            tag = 'scan'
-        elif 'Join' in node_type or node_type == 'Nested Loop':
-            tag = 'join'
-        elif 'Sort' in node_type:
-            tag = 'sort'
-        elif 'Aggregate' in node_type or 'Group' in node_type:
-            tag = 'agg'
-
-        item = self.qep_tree.insert(parent, "end", text=display_text, values=(total_cost, rows), tags=(tag,))
-        self.tree_item_to_node_id[item] = ui_node_id
-        self.qep_tree.item(item, open=True)
-
-        if 'Plans' in node:
-            for child in node['Plans']:
-                self.populate_tree(item, child)
-    
-    def _count_leaves(self, node):
-        children = node.get('Plans', [])
-        if not children:
-            return 1
-        return sum(self._count_leaves(child) for child in children)
-    
-
-    def _compute_subtree_width(self, node):
-        children = node.get('Plans', [])
-        node_id = id(node)
-
-        if not children:
-            width = self.box_w
-        else:
-            child_widths = [self._compute_subtree_width(child) for child in children]
-            width = sum(child_widths) + self.h_gap * (len(children) - 1)
-            width = max(width, self.box_w)
-
-        self.subtree_widths[node_id] = width
-        return width
-    
-    def _assign_positions(self, node, left, y):
-        node_id = id(node)
-        subtree_width = self.subtree_widths[node_id]
-        x = left + subtree_width / 2
-        self.node_positions[node_id] = (x, y)
-
-        children = node.get('Plans', [])
-        if not children:
-            return
-
-        current_left = left
-        child_y = y + self.v_gap
-
-        for child in children:
-            child_width = self.subtree_widths[id(child)]
-            self._assign_positions(child, current_left, child_y)
-            current_left += child_width + self.h_gap    
-
-    def draw_graph(self, plan):
-        self.canvas.delete("all")
-
-        # Reset zoom state for a newly drawn graph
-        self.zoom_scale = 1.0
-        self.zoom_var.set(1.0)
-        self.zoom_label.config(text="100%")
-
-        self.node_positions = {}
-        self.subtree_widths = {}
-
-        # Layout tuning
-        self.box_w = 170
-        self.box_h = 60
-        self.h_gap = 40
-        self.v_gap = 95
-        self.margin_x = 60
-        self.margin_y = 50
-
-        # Optional adaptive spacing for very large plans
-        leaf_count = self._count_leaves(plan)
-        self.h_gap = max(40, min(90, 1200 // max(1, leaf_count)))
-
-        # First pass: compute subtree widths
-        total_width = self._compute_subtree_width(plan)
-
-        # Center the whole tree on the canvas
-        canvas_w = max(self.canvas.winfo_width(), int(total_width + self.margin_x * 2))
-        root_left = (canvas_w - total_width) / 2
-
-        # Second pass: assign coordinates
-        self._assign_positions(plan, root_left, self.margin_y)
-
-        # Draw everything
-        self._draw_nodes_and_edges(plan)
-
-        # Update scroll region
-        self._update_canvas_scrollregion()
-
-    def _draw_nodes_and_edges(self, node):
-        node_id = id(node)
-        x, y = self.node_positions[node_id]
-        node_type = node.get('Node Type', 'Unknown')
-        ui_node_id = node.get("_ui_node_id")
-        click_tag = f"click_{ui_node_id}"
-
-        # Draw edges to children first
-        for child in node.get('Plans', []):
-            cx, cy = self.node_positions[id(child)]
-            self.canvas.create_line(
-                x, y + self.box_h / 2,
-                cx, cy - self.box_h / 2,
-                fill="#999",
-                width=2
-            )
-            self._draw_nodes_and_edges(child)
-
-        # Determine color
-        color = "#f8f9fa"
-        if 'Scan' in node_type:
-            color = "#e8f5e9"
-        elif 'Join' in node_type or node_type == 'Nested Loop':
-            color = "#e3f2fd"
-        elif 'Sort' in node_type:
-            color = "#fff3e0"
-        elif 'Aggregate' in node_type or 'Group' in node_type:
-            color = "#f3e5f5"
-
-        # Draw node box
-        self.canvas.create_rectangle(
-            x - self.box_w / 2, y - self.box_h / 2,
-            x + self.box_w / 2, y + self.box_h / 2,
-            fill=color, outline="#333", width=1.5,
-            tags=(click_tag,)
-        )
-
-        # Main node type text
-        self.canvas.create_text(
-            x, y - 12,
-            text=node_type,
-            font=("Segoe UI", 9, "bold"),
-            width=self.box_w - 10,
-            tags=(click_tag,)
-        )
-
-        # Show scanned table for Seq Scan / Index Scan
-        is_scan_node = node_type in ("Seq Scan", "Index Scan")
-        relation_name = node.get("Relation Name", "")
-        alias = node.get("Alias", "")
-
-        if is_scan_node and relation_name:
-            table_text = f"{relation_name}"
-            if alias and alias != relation_name:
-                table_text += f" ({alias})"
-
-            table_state = "normal" if self.zoom_scale >= 0.4 else "hidden"
-            self.canvas.create_text(
-                x, y + 2,
-                text=table_text,
-                font=("Segoe UI", 9, "bold"),
-                fill="#000000",
-                width=self.box_w - 10,
-                tags=(click_tag, "subtitle"),
-                state=table_state
-            )
-            subtext_y = y + 16
-        else:
-            subtext_y = y + 10
-
-        # Cost/rows subtext
-        subtext_state = "normal" if self.zoom_scale >= 0.65 else "hidden"
-        subtext = f"Cost: {node.get('Total Cost', 0):.0f} | Rows: {node.get('Plan Rows', 0):,}"
-        self.canvas.create_text(
-            x, subtext_y,
-            text=subtext,
-            font=("Segoe UI", 8),
-            fill="#555",
-            width=self.box_w - 10,
-            tags=(click_tag, "subtext"),
-            state=subtext_state
-        )
-
-        self.canvas.tag_bind(click_tag, "<Button-1>", lambda e, nid=ui_node_id: self.show_node_details(nid))
+        self.node_details_map  = {}
+        self.tree_item_to_node = {}
+        for lbl in self._perf_labels.values(): lbl.config(text="—")
+        self._sync_det("Ready — run a query to begin analysis.")
