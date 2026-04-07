@@ -50,6 +50,9 @@ class AppInterface(tk.Tk):
         self.node_details_map  = {}
         self.tree_item_to_node = {}
         self.zoom_scale        = 1.0
+        self.show_math_var     = tk.BooleanVar(value=False)
+        self.expanded_steps    = set()
+        self.detail_math_expanded = {}
 
         self._styles()
         self._layout()
@@ -287,7 +290,8 @@ class AppInterface(tk.Tk):
             spacing1=4, spacing2=1,
             padx=PAD + 4, pady=PAD,
             insertbackground=ACCENT,
-            selectbackground=ACCENT_LT)
+            selectbackground="#c7d2fe",
+            selectforeground=TEXT)
         vsb = ttk.Scrollbar(f, command=self.report_text.yview)
         self.report_text.configure(yscrollcommand=vsb.set)
         vsb.pack(side="right", fill="y")
@@ -314,9 +318,41 @@ class AppInterface(tk.Tk):
         self.report_text.tag_configure("math_block",  font=FONT, foreground="#475569") # slate-grey for derivations
         self.report_text.tag_configure("highlight",   font=FONT_B, foreground="#be185d") # pink for table names
         self.report_text.tag_configure("summary",     font=("Segoe UI", 11, "bold"),
-                                       foreground="#2563eb", spacing1=8, spacing3=4)
+                                       foreground="#2563eb", spacing1=6, spacing3=2)
         self.report_text.tag_configure("summary_item", font=FONT, foreground="#1e293b",
-                                       lmargin1=20, lmargin2=40, spacing1=2)
+                                       lmargin1=20, lmargin2=40, spacing1=1)
+        self.report_text.tag_configure("center", justify="center")
+        self.report_text.tag_configure("summary_access", font=FONT_B, foreground="#0f766e",
+                                       lmargin1=24, lmargin2=44, spacing1=1)
+        self.report_text.tag_configure("summary_join", font=FONT_B, foreground="#7c3aed",
+                                       lmargin1=24, lmargin2=44, spacing1=1)
+        self.report_text.tag_configure("summary_query", font=("Consolas", 9), foreground="#1e293b",
+                                       lmargin1=24, lmargin2=44, spacing1=1)
+        self.report_text.tag_configure("inline_query_heading",
+                                       font=("Segoe UI", 12, "bold"),
+                                       foreground="#1d4ed8",
+                                       lmargin1=24, lmargin2=44, spacing1=4, spacing3=2)
+        self.report_text.tag_configure(
+            "code_block",
+            font=("Consolas", 9),
+            foreground="#1e293b",
+            background="#f3f4f6",
+            lmargin1=28,
+            lmargin2=48,
+            rmargin=18,
+            spacing1=4,
+            spacing3=6
+        )
+        self.report_text.tag_configure("math_toggle", font=("Segoe UI", 9, "bold", "underline"),
+                                       foreground=ACCENT, spacing1=8)
+        self.report_text.tag_configure("mech", font=("Segoe UI", 10, "italic"),
+                                       foreground="#475569", spacing1=1)
+        self.report_text.tag_configure("metrics", font=("Segoe UI", 9, "bold"),
+                                       foreground="#be185d", spacing1=4)
+        self.report_text.tag_configure("rat", font=("Consolas", 10),
+                                       foreground="#ca8a04", spacing1=0)
+        self.report_text.tag_configure("mono", font=("Consolas", 9),
+                                       foreground="#475569", spacing1=0)
 
     # ── Tabular View ──────────────────────────────────────────────────────
     def _tab_tabular(self, nb):
@@ -393,7 +429,61 @@ class AppInterface(tk.Tk):
         txt.configure(yscrollcommand=vsb.set)
         vsb.pack(side="right", fill="y")
         txt.pack(fill="both", expand=True, padx=(PAD, 0), pady=(0, PAD))
+        self._configure_detail_tags(txt)
         return txt
+
+    def _configure_detail_tags(self, txt):
+        txt.tag_configure("step", font=("Segoe UI", 10, "bold"), foreground=ACCENT, spacing1=8, spacing3=2)
+        txt.tag_configure("summary", font=("Segoe UI", 10, "bold"), foreground="#2563eb", spacing1=4, spacing3=1)
+        txt.tag_configure("plain", font=FONT_MONO, foreground=TEXT)
+        txt.tag_configure("mech", font=("Segoe UI", 10, "italic"), foreground="#475569", spacing1=1)
+        txt.tag_configure("rat", font=("Consolas", 10), foreground="#ca8a04", spacing1=1)
+        txt.tag_configure("metrics", font=("Segoe UI", 9, "bold"), foreground="#be185d", spacing1=2)
+        txt.tag_configure("math_toggle", font=("Segoe UI", 9, "bold", "underline"), foreground=ACCENT, spacing1=4)
+        txt.tag_configure("math_block", font=("Consolas", 9), foreground="#475569", spacing1=0)
+    def _refresh_report_if_data(self):
+        if hasattr(self, '_last_res'):
+            self._fill_report(self._last_res)
+
+    def toggle_step_math(self, i, anchor_y=None):
+        tag = f"math_toggle_{i}"
+        pre_ranges = self.report_text.tag_ranges(tag)
+        pre_anchor_idx = str(pre_ranges[0]) if pre_ranges else None
+        pre_top_idx = self.report_text.index("@0,0")
+        pre_offset = 0
+        try:
+            if pre_anchor_idx:
+                pre_offset = int(self.report_text.count(pre_top_idx, pre_anchor_idx, "displaylines")[0])
+        except Exception:
+            pre_offset = 0
+
+        if i in self.expanded_steps:
+            self.expanded_steps.remove(i)
+        else:
+            self.expanded_steps.add(i)
+        self._refresh_report_if_data()
+        self.report_text.update_idletasks()
+
+        ranges = self.report_text.tag_ranges(tag)
+        if not ranges:
+            return
+        anchor_idx = str(ranges[0])
+        try:
+            post_top_idx = self.report_text.index("@0,0")
+            post_offset = int(self.report_text.count(post_top_idx, anchor_idx, "displaylines")[0])
+            delta = post_offset - pre_offset
+            if delta != 0:
+                self.report_text.yview_scroll(delta, "units")
+            self.report_text.update_idletasks()
+        except Exception:
+            # Fallback for unexpected index parsing edge cases.
+            self.report_text.see(anchor_idx)
+            self.report_text.update_idletasks()
+
+    def _on_math_toggle_click(self, event, idx):
+        self.toggle_step_math(idx, anchor_y=event.y)
+        # Stop Text widget default click behavior (cursor/view adjustments).
+        return "break"
 
     # ──────────────────────────────────────────────────────────────────────────
     #  DATA & EVENTS
@@ -409,6 +499,7 @@ class AppInterface(tk.Tk):
 
     def update_result(self, error, res, qep_json, node_details, data, stats):
         if error:
+            err_l = error.lower()
             if error == "constraint_bypass":
                 msg = (
                     "⚠️  Query cannot be executed with the selected filter constraints.\n\n"
@@ -422,7 +513,40 @@ class AppInterface(tk.Tk):
                 self.report_text.delete("1.0", "end")
                 self.report_text.insert("end", msg, "audit")
                 self.report_text.config(state="disabled")
-            elif "QEP Error" in error or "could not" in error.lower():
+            elif ("syntax error" in err_l or "parse error" in err_l or
+                  "does not exist" in err_l or "undefined" in err_l or
+                  "invalid input syntax" in err_l or "operator does not exist" in err_l or
+                  "relation" in err_l and "does not exist" in err_l or
+                  "column" in err_l and "does not exist" in err_l):
+                friendly = (
+                    "⚠️  SQL query error.\n\n"
+                    "PostgreSQL could not execute the query text as written.\n"
+                    "Please verify syntax, table/column names, aliases, and data types.\n\n"
+                    f"Details: {error}"
+                )
+                self.report_text.config(state="normal")
+                self.report_text.delete("1.0", "end")
+                self.report_text.insert("end", friendly, "audit")
+                self.report_text.config(state="disabled")
+            elif "QEP Error" in error:
+                if "could not devise a query plan" in err_l or "enable_" in err_l or "constraint" in err_l:
+                    friendly = (
+                        "⚠️  Query execution not possible with the selected filter settings.\n\n"
+                        "PostgreSQL cannot satisfy ALL the chosen join/scan constraints for this query.\n"
+                        "Try relaxing the filter to 'All' or choosing a compatible method."
+                    )
+                else:
+                    friendly = (
+                        "⚠️  SQL query error.\n\n"
+                        "PostgreSQL could not execute the query text as written.\n"
+                        "Please verify syntax, table/column names, aliases, and data types.\n\n"
+                        f"Details: {error}"
+                    )
+                self.report_text.config(state="normal")
+                self.report_text.delete("1.0", "end")
+                self.report_text.insert("end", friendly, "audit")
+                self.report_text.config(state="disabled")
+            elif "could not" in err_l:
                 friendly = (
                     "⚠️  Query execution not possible with the selected filter settings.\n\n"
                     "PostgreSQL cannot satisfy ALL the chosen join/scan constraints for this query.\n"
@@ -435,6 +559,9 @@ class AppInterface(tk.Tk):
             else:
                 messagebox.showerror("Error", error)
             return
+        
+        self._last_res = res  # CACHE FOR TOGGLE
+        self.expanded_steps = set() # Reset on new query
         self.node_details_map = node_details or {}
 
         self._fill_report(res)
@@ -453,54 +580,148 @@ class AppInterface(tk.Tk):
     def _fill_report(self, res):
         t = self.report_text
         t.config(state="normal"); t.delete("1.0","end")
-
-        # ── Part 1: Expert Derivation ──────────────────────────────────────
-        # t.insert("end", "[ EXPERT DERIVATION ]\n", "summary")
-
-        current_tag = "plain"
-        for line in res.get("annotated_query","").split("\n"):
-            stripped = line.strip()
-            # Skip the audit block entirely
-            if any(k in stripped for k in ("=== ELITE", "📍 PRIMARY", "💡 RECOMMENDATION",
-                                           "====================", "Audit",
-                                           "This step accounts for")):
-                continue
-                
-            if stripped.startswith("--- STEP"):
-                current_tag = "plain"
-                t.insert("end", stripped + "\n", "step")
-            elif any(k in stripped for k in ("Join Condition:", "Index Cond:", "Filter Condition:", "Hash Key:", "Grouping By:", "Index Used:", "Matches sorted inputs")):
-                # Key info stays Green but matches Alt indentation if prefixed with >>>
-                if stripped.startswith(">>>"):
-                    t.insert("end", "      " + stripped[3:].lstrip() + "\n", "how")
+        summary = res.get("summary", [])
+        if summary:
+            query_sketch = ""
+            comment_lines = []
+            access_parts = []
+            join_parts = []
+            for line in summary:
+                if line.startswith("Query Sketch: "):
+                    query_sketch = line[len("Query Sketch: "):]
+                elif line.startswith("Execution Flow: "):
+                    comment_lines.append(f"- {line}")
+                elif line.startswith("Access: "):
+                    payload = line[len("Access: "):]
+                    access_parts = [p.strip().rstrip(".") for p in payload.split(". ") if p.strip()]
+                elif line.startswith("Join: "):
+                    payload = line[len("Join: "):]
+                    join_parts = [p.strip().rstrip(".") for p in payload.split(". ") if p.strip()]
                 else:
-                    t.insert("end", line + "\n", "how")
-            elif stripped.startswith(">>>"):
-                # Muted details take precedence (no colored math results inside alt plans)
-                t.insert("end", "      " + stripped[3:].lstrip() + "\n", "alt_detail")
-            elif stripped.startswith("[MATHEMATICAL DERIVATION]"):
-                current_tag = "how"
-                t.insert("end", line + "\n", current_tag)
-            elif stripped.startswith("[PLAN SELECTION RATIONALE]"):
-                current_tag = "why"
-                t.insert("end", line + "\n", current_tag)
-            elif "RESULT:" in stripped or "COST:" in stripped:
-                # Colorize cost results
-                tag = "math_res" if "RESULT:" in stripped else "math_pg"
-                t.insert("end", line + "\n", tag)
-            elif any(k in stripped for k in ("Formula:", "Computation:", "Input:", "Parameters:",
-                                           "Memory Model", "System Check", "Join Complexity",
-                                           "Phase CPU", "One-Pass", "HDD Spill", "Retention",
-                                           "Strategy:", "In-Memory Sort", "External Merge", "Mechanism:",
-                                           "B-Tree:", "I/O Model:", "Selectivity:", "Probability:", "Page Count:")):
-                t.insert("end", line + "\n", "math_block")
-            elif stripped == "":
-                current_tag = "plain"
-                t.insert("end", "\n", "plain")
-            else:
-                # Use current_tag for block consistency (HOW stays Green, WHY stays Amber)
-                t.insert("end", line + "\n", current_tag)
+                    comment_lines.append(f"- {line}")
+
+            t.insert("end", "[ SUMMARY ]\n", ("summary", "center"))
+            # Start code-block styling before the inline query label.
+            code_start = t.index("end")
+            t.insert("end", "Inline Query\n", "inline_query_heading")
+            block_lines = []
+            if query_sketch:
+                line = f"{query_sketch}\n"
+                t.insert("end", line, "summary_query")
+                block_lines.append(line.rstrip("\n"))
+            t.insert("end", "/*\n", "summary_query")
+            block_lines.append("/*")
+            t.insert("end", "Query Summary:\n", "summary_query")
+            block_lines.append("Query Summary:")
+            for c in comment_lines:
+                if c.startswith("- Tables: ") or c.startswith("- Filters: ") or c.startswith("- Execution Flow: "):
+                    t.insert("end", f"{c}\n", "summary_query")
+                    block_lines.append(c)
+            if access_parts:
+                t.insert("end", "- Access:\n", "summary_query")
+                block_lines.append("- Access:")
+                for p in access_parts:
+                    t.insert("end", f"  - {p}.\n", "summary_query")
+                    block_lines.append(f"  - {p}.")
+            if join_parts:
+                t.insert("end", "- Join:\n", "summary_query")
+                block_lines.append("- Join:")
+                for p in join_parts:
+                    t.insert("end", f"  - {p}.\n", "summary_query")
+                    block_lines.append(f"  - {p}.")
+            t.insert("end", "*/\n", "summary_query")
+            block_lines.append("*/")
+            self._latest_summary_block = "\n".join(block_lines)
+            code_end = t.index("end-1c")
+            t.tag_add("code_block", code_start, code_end)
+            t.insert("end", "\u2500"*48 + "\n", "plain")
+            t.insert("end", "[ DETAILED FLOW ]\n", ("summary", "center"))
+        
+        for i, step in enumerate(res.get("steps", [])):
+            # Step Heading
+            t.insert("end", f"{step['title']}\n", "step")
+            
+            # 1. LOGIC
+            t.insert("end", "[ LOGIC ]\n", "summary")
+            t.insert("end", step.get("logic", "N/A") + "\n", "plain")
+            
+            # 2. MECHANISM
+            t.insert("end", "[ MECHANISM ]\n", "summary")
+            mech_start = t.index("end-1c")
+            t.insert("end", step.get("mechanism", "N/A") + "\n", "mech")
+            mech_end = t.index("end-1c")
+            self._highlight_report_terms(mech_start, mech_end)
+
+            # 3. PLANNER RATIONALE (Always visible summary)
+            if step.get("rationale"):
+                t.insert("end", "[ PLANNER RATIONALE ]\n", "summary")
+                rat_start = t.index("end-1c")
+                t.insert("end", step["rationale"] + "\n", "rat")
+                rat_end = t.index("end-1c")
+                self._highlight_report_terms(rat_start, rat_end)
+
+            # 4. METRICS
+            t.insert("end", "[ METRICS ]\n", "summary")
+            t.insert("end", step.get("metrics", "N/A") + "\n", "metrics")
+            
+            # 5. MATHEMATICAL DERIVATION (Toggleable)
+            if step.get("math"):
+                is_expanded = i in self.expanded_steps
+                lbl = "[ Hide Cost Explanation \u25b4 ]" if is_expanded else "[ See Cost Explanation \u25be ]"
+                tag = f"math_toggle_{i}"
+                
+                t.insert("end", f"{lbl}\n", ("math_toggle", tag))
+                
+                if is_expanded:
+                    t.insert("end", step["math"] + "\n", "math_block")
+                
+            t.insert("end", "\u2500"*48 + "\n", "plain")
+
+        recs = res.get("recommendations", [])
+        t.insert("end", "[ RECOMMENDED FIXES ]\n", ("summary", "center"))
+        if recs:
+            for r in recs:
+                t.insert("end", f"- {r}\n", "summary_item")
+                if r.startswith("🛠 Fix"):
+                    t.insert("end", "\n", "plain")
+        else:
+            t.insert("end", "- No fixes for now.\n", "summary_item")
+        t.insert("end", "\u2500"*48 + "\n", "plain")
+
+        self._bind_toggles(res)
         t.config(state="disabled")
+
+    def _highlight_report_terms(self, start_idx, end_idx):
+        txt = self.report_text
+        patterns = [
+            r"\m[a-z]_[a-z0-9_]+\M",  # key-like identifiers: l_orderkey
+            r"\mLIMIT\M",
+            r"\mTop-N\M",
+            r"\mwork_mem\M",
+            r"\mGroupAggregate\M",
+            r"\mHash Join\M",
+            r"\mNested Loop\M",
+            r"\mMerge Join\M",
+        ]
+        for p in patterns:
+            pos = start_idx
+            while True:
+                match = txt.search(p, pos, stopindex=end_idx, regexp=True)
+                if not match:
+                    break
+                count = tk.IntVar()
+                txt.search(p, match, stopindex=end_idx, regexp=True, count=count)
+                length = max(1, count.get())
+                txt.tag_add("highlight", match, f"{match}+{length}c")
+                pos = f"{match}+{length}c"
+
+    def _bind_toggles(self, res):
+        for i, _ in enumerate(res.get("steps", [])):
+            tag = f"math_toggle_{i}"
+            # Capture i and block default Text click behavior.
+            self.report_text.tag_bind(tag, "<Button-1>", lambda e, idx=i: self._on_math_toggle_click(e, idx))
+            self.report_text.tag_bind(tag, "<Enter>", lambda e, t=tag: self.report_text.tag_config(t, foreground="#1e40af"))
+            self.report_text.tag_bind(tag, "<Leave>", lambda e, t=tag: self.report_text.tag_config(t, foreground=ACCENT))
 
     # ── Tree ──────────────────────────────────────────────────────────────
     def _fill_tree(self, parent, node):
@@ -600,38 +821,55 @@ class AppInterface(tk.Tk):
             "No mathematical derivation for this intermediate operator.")
         for w in (self.tree_det, self.graph_det):
             w.config(state="normal"); w.delete("1.0","end")
-            
-            current_tag = "plain"
-            for line in d.split("\n"):
-                stripped = line.strip()
-                if any(k in stripped for k in ("Join Condition:", "Index Cond:", "Filter Condition:", "Hash Key:", "Grouping By:", "Index Used:", "Matches sorted inputs")):
-                    w.insert("end", line + "\n", "how")
-                elif stripped.startswith(">>>"):
-                    w.insert("end", line + "\n", "alt_detail")
-                elif "FORMULA RESULT:" in stripped:
-                    w.insert("end", line + "\n", "math_res")
-                elif "POSTGRESQL COST:" in stripped:
-                    w.insert("end", line + "\n", "math_pg")
-                elif any(k in stripped for k in ("Join Condition:", "Index Cond:", "Filter Condition:", "Hash Key:", "Grouping By:", "Index Used:", "Matches sorted inputs")):
-                    w.insert("end", line + "\n", "how")
-                elif any(k in stripped for k in ("Formula:", "Computation:", "Input:", "Parameters:",
-                                               "Memory Model", "System Check", "Join Complexity",
-                                               "Phase CPU", "One-Pass", "HDD Spill", "Retention",
-                                               "Strategy:", "In-Memory Sort", "External Merge", "Mechanism:",
-                                               "B-Tree:", "I/O Model:", "Selectivity:", "Probability:", "Page Count:")):
-                    w.insert("end", line + "\n", "math_block")
-                elif "[PLAN SELECTION RATIONALE]" in stripped:
-                    current_tag = "why"
-                    w.insert("end", line + "\n", current_tag)
-                elif "[MATHEMATICAL DERIVATION]" in stripped:
-                    current_tag = "how"
-                    w.insert("end", line + "\n", current_tag)
-                elif stripped.startswith("Step"):
-                    w.insert("end", line + "\n", "step")
-                else:
-                    w.insert("end", line + "\n", current_tag)
-            
+
+            lines = d.split("\n")
+            step_title = lines[0] if lines else "Step"
+            logic = mechanism = rationale = metrics = math = ""
+            section = None
+            for line in lines[1:]:
+                s = line.strip()
+                if s == "[ LOGIC ]":
+                    section = "logic"; continue
+                if s == "[ MECHANISM ]":
+                    section = "mechanism"; continue
+                if s == "[ PLANNER RATIONALE ]":
+                    section = "rationale"; continue
+                if s == "[ METRICS ]":
+                    section = "metrics"; continue
+                if s == "[ MATHEMATICAL DERIVATION ]":
+                    section = "math"; continue
+                if section == "logic": logic += line + "\n"
+                elif section == "mechanism": mechanism += line + "\n"
+                elif section == "rationale": rationale += line + "\n"
+                elif section == "metrics": metrics += line + "\n"
+                elif section == "math": math += line + "\n"
+
+            w.insert("end", step_title + "\n", "step")
+            w.insert("end", "[ LOGIC ]\n", "summary")
+            w.insert("end", logic.strip() + "\n", "plain")
+            w.insert("end", "[ MECHANISM ]\n", "summary")
+            w.insert("end", mechanism.strip() + "\n", "mech")
+            if rationale.strip():
+                w.insert("end", "[ PLANNER RATIONALE ]\n", "summary")
+                w.insert("end", rationale.strip() + "\n", "rat")
+            if metrics.strip():
+                w.insert("end", "[ METRICS ]\n", "summary")
+                w.insert("end", metrics.strip() + "\n", "metrics")
+            if math.strip():
+                expanded = self.detail_math_expanded.get(node_id, False)
+                lbl = "[ Hide Cost Explanation ▴ ]" if expanded else "[ See Cost Explanation ▾ ]"
+                tag = f"detail_math_toggle_{node_id}"
+                w.insert("end", lbl + "\n", ("math_toggle", tag))
+                if expanded:
+                    w.insert("end", math.strip() + "\n", "math_block")
+                w.tag_bind(tag, "<Button-1>", lambda e, nid=node_id: self._toggle_detail_math(nid))
+                w.tag_bind(tag, "<Enter>", lambda e, t=tag, wid=w: wid.tag_config(t, foreground="#1e40af"))
+                w.tag_bind(tag, "<Leave>", lambda e, t=tag, wid=w: wid.tag_config(t, foreground=ACCENT))
             w.config(state="disabled")
+
+    def _toggle_detail_math(self, node_id):
+        self.detail_math_expanded[node_id] = not self.detail_math_expanded.get(node_id, False)
+        self._select_node(node_id)
 
     def on_tree_select(self, _):
         sel = self.qep_tree.selection()

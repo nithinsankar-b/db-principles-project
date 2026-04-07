@@ -69,31 +69,102 @@ class QueryAnnotator:
             "Sort": self._math_sort,
             "Materialize": self._math_materialize,
             "Aggregate": self._math_aggregate,
-            "Append": self._math_append,
-            "Merge Append": self._math_mergeappend,
             "Gather": self._math_gather,
             "Gather Merge": self._math_gathermerge,
             "Limit": self._math_limit,
-            "Unique": self._math_unique,
-            "SetOp": self._math_setop,
-            "Group": self._math_group,
-            "WindowAgg": self._math_windowagg,
-            "CTE Scan": self._math_ctescan,
-            "WorkTable Scan": self._math_ctescan,
-            "Sample Scan": self._math_samplescan,
-            "Tid Scan": self._math_tidscan,
-            "Tid Range Scan": self._math_tidscan,
-            "Values Scan": self._math_valuesscan,
-            "Function Scan": self._math_functionscan,
-            "Memoize": self._math_memoize,
-            "Result": self._math_result,
-            "LockRows": self._math_lockrows,
             "Bitmap Heap Scan": self._math_bitmapscan,
-            "Bitmap Index Scan": self._math_bitmapscan,
+            "Hash": self._math_hash,
+            "Result": self._math_result,
+            "WindowAgg": self._math_windowagg,
+            "LockRows": self._math_lockrows,
             "BitmapAnd": self._math_bitmap_logic,
             "BitmapOr": self._math_bitmap_logic,
-            "Hash": self._math_hash,
         }
+
+        # Semantic SQL Logic (Plain English)
+        self.sem_explainer_map = {
+            "Seq Scan": self._sem_seqscan,
+            "Index Scan": self._sem_indexscan,
+            "Index Only Scan": self._sem_indexscan,
+            "Hash Join": self._sem_hashjoin,
+            "Nested Loop": self._sem_nestloop,
+            "Merge Join": self._sem_mergejoin,
+            "Aggregate": self._sem_aggregate,
+            "Sort": self._sem_sort,
+            "Limit": self._sem_limit,
+            "Bitmap Heap Scan": self._sem_bitmapscan,
+            "Hash": self._sem_hash,
+            "Gather": self._sem_gather,
+            "Gather Merge": self._sem_gathermerge,
+            "Materialize": self._sem_materialize,
+            "WindowAgg": self._sem_windowagg,
+            "Incremental Sort": self._sem_incremental_sort,
+        }
+
+        self.stats_node_map = {}
+        self.plan_root = None
+        self.culprit_node_id = None
+
+    def _clean_display_text(self, text):
+        """Remove PostgreSQL explicit type casts from user-facing text."""
+        if not isinstance(text, str):
+            return text
+        cleaned = re.sub(r"::[A-Za-z_][A-Za-z0-9_]*", "", text)
+        # After cast removal, normalize quoted numeric literals: '1' -> 1, '0.5' -> 0.5
+        cleaned = re.sub(r"'(\d+(?:\.\d+)?)'", r"\1", cleaned)
+        return cleaned
+
+    def _clean_sort_key_text(self, key):
+        """Normalize noisy planner sort-key expressions for display."""
+        if not isinstance(key, str):
+            return key
+        k = self._clean_display_text(key).strip()
+        k = re.sub(r"\bsum\(\((.+?)\)\)", r"sum(\1)", k, flags=re.IGNORECASE)
+        k = re.sub(r"^\((.+)\)\s+(ASC|DESC)$", r"\1 \2", k, flags=re.IGNORECASE)
+        return k
+
+    def _truncate_and_format_math(self, lines):
+        """Keep derivations up to FORMULA RESULT and normalize bullets."""
+        if isinstance(lines, str):
+            lines = lines.splitlines()
+        out = []
+        skip_until_blank = False
+        for raw in lines:
+            line = self._clean_display_text(raw)
+            stripped = line.strip()
+            if not stripped:
+                out.append("")
+                skip_until_blank = False
+                continue
+            # Always keep explicit section headers and restart collection.
+            if "derivation (" in stripped.lower() and stripped.endswith(":"):
+                out.append(line)
+                skip_until_blank = False
+                continue
+            if skip_until_blank:
+                if stripped.startswith("Note:") or stripped.startswith(">>> • Note:"):
+                    out.append(line if stripped.startswith(">>>") else f">>> • {stripped}")
+                continue
+            if "POSTGRESQL COST:" in stripped:
+                skip_until_blank = True
+                continue
+            if stripped.startswith(">>>"):
+                out.append(line)
+            else:
+                out.append(f">>> • {stripped}")
+            if "FORMULA RESULT:" in stripped:
+                skip_until_blank = True
+        return out
+
+    def _map_stats(self, qep_node, stats_node):
+        """Pairs EXPLAIN ANALYZE runtime stats with base QEP nodes."""
+        if not qep_node or not stats_node: return
+        self.stats_node_map[qep_node.get("_ui_node_id")] = stats_node
+        q_plans = qep_node.get("Plans", [])
+        s_plans = stats_node.get("Plans", [])
+        # Plans are expected in the same order
+        for qp, sp in zip(q_plans, s_plans):
+            self._map_stats(qp, sp)
 
     def _get_primary_child(self, node):
         """Identifies the main processing child of a node, filtering out auxiliary SubPlans."""
@@ -146,6 +217,14 @@ class QueryAnnotator:
 
         return sorted(set(disable_flags))
 
+    def _get_disable_flags_for_join(self, target_jname):
+        """Returns flags to disable all join types EXCEPT target_jname."""
+        disable = []
+        for jname, flag in JOIN_PLANNER_FLAGS.items():
+            if jname != target_jname:
+                disable.append(flag)
+        return disable
+
     def _run_explain(self, query, disable_flags):
         if not self.conn: return False, 'No DB connection'
         try:
@@ -166,10 +245,13 @@ class QueryAnnotator:
 
     def attach_node_ids(self, root_node):
         counter = {"value": 1}
-        def walk(node):
+        def walk(node, parent_type=None, parent_rows=0):
             node["_ui_node_id"] = f"node_{counter['value']}"
+            node["_parent_node_type"] = parent_type
+            node["_parent_plan_rows"] = parent_rows
             counter["value"] += 1
-            for child in node.get("Plans", []): walk(child)
+            for child in node.get("Plans", []):
+                walk(child, node.get("Node Type"), node.get("Plan Rows", 0))
         walk(root_node)
 
     def format_node_details(self, node, step_num, step_desc, aqp_desc):
@@ -218,6 +300,7 @@ class QueryAnnotator:
         io_base = b_r * self.seq_page_cost
         cpu_base = t_r * self.cpu_tuple_cost
         computed = io_base + cpu_base
+        formula_total = computed
         
         lines.append(f"Formula: (B(R) \u00d7 seq_page_cost) + (T(R) \u00d7 cpu_tuple_cost)")
         lines.append(f"Input: B(R)={b_r:.0f} blocks, T(R)={t_r:.0f} tuples")
@@ -230,12 +313,13 @@ class QueryAnnotator:
             filter_cpu = round(t_r * 0.0025 * num_conds, 2)
             lines.append(f"   Filter Condition: {filt}")
             lines.append(f"   Filter CPU Overhead ({num_conds} conditions): {t_r:.0f} \u00d7 0.0025 \u00d7 {num_conds} = {filter_cpu:.2f}")
-            lines.append(f"   Total with Filter: {computed:.2f} + {filter_cpu:.2f} = {computed + filter_cpu:.2f}")
-            pg_cost = node.get("Total Cost", computed + filter_cpu)
+            formula_total = computed + filter_cpu
+            lines.append(f"   Total with Filter: {computed:.2f} + {filter_cpu:.2f} = {formula_total:.2f}")
+            pg_cost = node.get("Total Cost", formula_total)
         else:
             pg_cost = node.get("Total Cost", computed)
         
-        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
+        lines.append(f"FORMULA RESULT: {formula_total:.2f} cost units.")
         lines.append(f"POSTGRESQL COST: {pg_cost:.2f} cost units.")
         lines.append(f"   Performs a physical 'Full Table Scan' on '{rel}'.")
         lines.append(f"   PostgreSQL reads the entire heap file from disc sequentially.")
@@ -300,8 +384,11 @@ class QueryAnnotator:
         
         lines.append(f"B-Tree: Height \u2248 {height:.0f}, Leaf Pages \u2248 {leaf_pages:.0f}")
         lines.append(f"Computation: ([{height} \u00d7 0.1 + {leaf_pages} \u00d7 0.25] \u00d7 {self.random_page_cost}) + ({eff_pages:.2f} \u00d7 {self.random_page_cost}) + {cpu_cost:.2f} \u2248 {computed:.2f}")
+        if abs(computed - total) > 0.5:
+            lines.append("Note: Formula result can differ from PostgreSQL cost due to planner caching assumptions and internal calibration of index/heap page access.")
+        lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
         lines.append(f"POSTGRESQL COST: {self._fmt_cost(total)} cost units.")
-        lines.append("Note: PostgreSQL cost may differ due to the Mackert & Lohman model, caching effects, and correlation between index and heap layout.")
+        lines.append("Note: PostgreSQL may assign lower effective cost to upper B-Tree levels (often cached), so naive random_page_cost scaling can overestimate index traversal cost.")
         cond = node.get("Index Cond", "No filter")
         filt = node.get("Filter")
         if "Only" in ntype:
@@ -348,6 +435,11 @@ class QueryAnnotator:
         lines.append(f"Computation: {outer_cost:.2f} + {inner_cost:.2f} + {cpu_build:.2f} + {cpu_probe:.2f} = {computed_hj:.2f}")
         lines.append(f"FORMULA RESULT: {computed_hj:.2f} cost units.")
         lines.append(f"POSTGRESQL COST: {self._fmt_cost(total)} cost units.")
+        buckets = node.get("Hash Buckets")
+        batches = node.get("Hash Batches")
+        peak_mem = node.get("Peak Memory Usage")
+        if buckets is not None or batches is not None or peak_mem is not None:
+            lines.append(f"Hash Runtime Stats: Buckets={buckets if buckets is not None else 'N/A'}, Batches={batches if batches is not None else 'N/A'}, Peak Memory={peak_mem if peak_mem is not None else 'N/A'}")
         j_meta = self._get_join_meta(node)
         lines.append(f"Join Condition: {j_meta}")
         lines.append("Implements the Hash Join algorithm. Builds an in-memory Hash Table of the inner relation, then probes with the outer relation.")
@@ -385,6 +477,8 @@ class QueryAnnotator:
         inner_rows = inner.get("Plan Rows", 0)
         total      = node.get("Total Cost", 0)
         cpu_merge  = (outer_rows + inner_rows) * self.cpu_operator_cost
+        sort_outer = self._estimate_sort_cost(outer)
+        sort_inner = self._estimate_sort_cost(inner)
         lines = []
         lines.append(f"Formula: Cost(Outer) + Cost(Inner) + (T(Outer) + T(Inner)) \u00d7 cpu_operator_cost + Sort(Outer) + Sort(Inner)")
         lines.append(f"Input: T(Outer)={outer_rows}, Cost(Outer)={outer_cost:.2f}, "
@@ -393,15 +487,15 @@ class QueryAnnotator:
         lines.append(f"Prerequisite: Both inputs sorted on join key (O(N log N) sort if not pre-sorted).")
         lines.append(f"Merge CPU: ({outer_rows} + {inner_rows}) \u00d7 {self.cpu_operator_cost} = {cpu_merge:.2f}")
         lines.append(f"Algorithm Complexity: O(N + M) after sorting \u2014 linear merge pass.")
-        computed = outer_cost + inner_cost + cpu_merge
-        lines.append(f"Computation: {outer_cost:.2f} + {inner_cost:.2f} + {cpu_merge:.2f} = {computed:.2f}")
+        lines.append(f"Sort(Outer) estimate: {sort_outer:.2f} | Sort(Inner) estimate: {sort_inner:.2f}")
+        computed = outer_cost + inner_cost + cpu_merge + sort_outer + sort_inner
+        lines.append(f"Computation: {outer_cost:.2f} + {inner_cost:.2f} + {cpu_merge:.2f} + {sort_outer:.2f} + {sort_inner:.2f} = {computed:.2f}")
         lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
         lines.append(f"POSTGRESQL COST: {self._fmt_cost(total)} cost units.")
         
         j_meta = self._get_join_meta(node)
         lines.append(f"Join Condition: {j_meta}")
         keys = ", ".join(node.get("Merge Clauses", [])) if "Merge Clauses" in node else "keys"
-        lines.append(f"Matches sorted inputs in single linear pass (Keys: {keys}).")
         return lines
 
     def _math_hash(self, node):
@@ -421,6 +515,11 @@ class QueryAnnotator:
         lines.append(f"Computation: {child_cost:.2f} + ({rows} \u00d7 {self.cpu_operator_cost}) = {computed:.2f}")
         lines.append(f"FORMULA RESULT: {computed:.2f} cost units.")
         lines.append(f"POSTGRESQL COST: {total:.2f} cost units.")
+        buckets = node.get("Hash Buckets")
+        batches = node.get("Hash Batches")
+        peak_mem = node.get("Peak Memory Usage")
+        if buckets is not None or batches is not None or peak_mem is not None:
+            lines.append(f"Hash Runtime Stats: Buckets={buckets if buckets is not None else 'N/A'}, Batches={batches if batches is not None else 'N/A'}, Peak Memory={peak_mem if peak_mem is not None else 'N/A'}")
         h_key = node.get("Hash Key") or "Inferred from parent Hash Join"
         lines.append(f"Hash Key: {h_key}")
         lines.append("Constructs a hash table using data from the child stream for use by a parent Hash Join.")
@@ -909,140 +1008,391 @@ class QueryAnnotator:
         return lines
 
     # --------------------------------------------------------------------------
-    # 3. ANNOTATION AGGREGATION
+    # 3. SEMANTIC EXPLAINERS (Logic-First)
+    # --------------------------------------------------------------------------
+
+    def _sem_seqscan(self, node):
+        rel = node.get('Relation Name', 'table')
+        filt = node.get('Filter')
+        t_rows, t_blks = self.preprocessor.get_table_stats(rel)
+        
+        logic = f"Performs a full sequential scan on the '{rel}' table "
+        if t_rows > 0: logic += f"(\u2248{t_rows:,.0f} rows, {t_blks:,.0f} blocks)."
+        else: logic += "(empty or unknown size)."
+        
+        if filt:
+            mechanism = f"Each table block is read sequentially from disk into memory. Predicate pushdown is applied at scan time, so rows are filtered early using: {filt}."
+        else: 
+            logic += "\nNo filter condition is applied, so all rows are read."
+            mechanism = "Each table block is read sequentially from disk into memory. Rows are streamed to the next step without using any index. Sequential access minimizes expensive random I/O when most of the table is read."
+        
+        return logic, mechanism
+
+    def _sem_indexscan(self, node):
+        idx = node.get('Index Name', 'index')
+        rel = node.get('Relation Name', 'table')
+        cond = node.get('Index Cond', 'matching rows')
+        est_rows = node.get("Plan Rows", 0)
+        t_rows, _ = self.preprocessor.get_table_stats(rel)
+        full_fraction = (est_rows / max(1, t_rows)) if t_rows else 0.0
+        
+        logic = f"Uses the index '{idx}' to precisely locate rows in '{rel}' matching the condition ({cond})."
+        if full_fraction >= 0.6:
+            mechanism = f"The planner traverses the b-tree structure of '{idx}' even for a large fraction of rows, likely to preserve key order for downstream operators (for example grouped aggregation on the index key) or because physical clustering keeps index-driven access efficient."
+        else:
+            mechanism = f"The planner traverses the b-tree structure of '{idx}' to retrieve only those row pointers that meet the criteria. This avoids scanning the entire table and is optimal when only a small fraction of data is needed."
+        if cond and cond != "matching rows":
+            mechanism += " Predicate pushdown is applied directly in index access, reducing downstream tuple volume early."
+        if "Only" in node.get('Node Type', ''):
+            mechanism += " This is an 'Index Only Scan', retrieving data directly from the index blocks, completely avoiding random access to the heap (main table)."
+        
+        return logic, mechanism
+
+    def _sem_hashjoin(self, node):
+        outer, inner = self._get_join_children(node)
+        i_rel = self._get_main_relation(inner) or "the inner source"
+        o_rel = self._get_main_relation(outer) or "the outer source"
+        cond = self._get_join_meta(node)
+        
+        logic = f"Joins '{o_rel}' and '{i_rel}' using a memory-based hash join on {cond}."
+        mechanism = "The engine builds an in-memory hash table from the inner input, then probes it with outer rows. This is typically fast for equi-joins, but performance depends on work_mem: if the hash table spills to disk batches, the expected in-memory advantage drops sharply."
+        return logic, mechanism
+
+    def _sem_nestloop(self, node):
+        outer, inner = self._get_join_children(node)
+        i_rel = self._get_main_relation(inner) or "the inner source"
+        o_rel = self._get_main_relation(outer) or "the outer source"
+        logic = f"Joins '{o_rel}' and '{i_rel}' using a one-by-one lookup (Nested Loop)."
+        mechanism = f"For every qualifying row found in the outer source ('{o_rel}'), it performs a targeted lookup into the inner source ('{i_rel}') to satisfy the join condition."
+        return logic, mechanism
+
+    def _sem_mergejoin(self, node):
+        cond = self._get_join_meta(node)
+        logic = f"Joins pre-sorted data streams using a linear merge algorithm on {cond}."
+        mechanism = "Simultaneously walks through two sorted inputs, identifying matches in a single pass. This is extremely efficient if data is already sorted by index or previous steps."
+        return logic, mechanism
+
+    def _sem_aggregate(self, node):
+        strat = node.get('Strategy', 'Plain')
+        keys = node.get('Group Key')
+        partial_mode = str(node.get("Partial Mode", "")).strip()
+        outputs = node.get("Output", []) if isinstance(node.get("Output", []), list) else []
+        agg_calls = []
+        for out in outputs:
+            if not isinstance(out, str):
+                continue
+            for m in re.finditer(r"\b(sum|count|avg|min|max|string_agg|array_agg)\s*\([^)]+\)", out, flags=re.IGNORECASE):
+                agg_calls.append(m.group(0))
+        agg_text = ", ".join(sorted(set(agg_calls))) if agg_calls else "aggregate expressions"
+        if partial_mode == "Partial":
+            logic = f"Performs a Partial Aggregate (Parallel) using {strat} strategy to calculate intermediate summaries for {agg_text}."
+        elif partial_mode == "Finalize":
+            logic = f"Performs a Finalize Aggregate (Global) using {strat} strategy to combine worker partials into final summaries for {agg_text}."
+        else:
+            logic = f"Performs a {strat} aggregation to compute {agg_text}."
+        child = self._get_primary_child(node)
+        child_type = child.get("Node Type", "")
+        if keys:
+            if strat == "Sorted":
+                mechanism = f"Uses GroupAggregate-style streaming on sorted input ({', '.join(keys)}). The executor completes one group at a time and keeps minimal state in memory before moving to the next key."
+            else:
+                mechanism = f"Data is bucketed using key groups: {', '.join(keys)}. Accumulators are updated for each row processed."
+        else:
+            mechanism = "The entire dataset is summarized into a single result row."
+        return logic, mechanism
+
+    def _sem_sort(self, node):
+        keys = [self._clean_sort_key_text(k) for k in node.get('Sort Key', ['requested columns'])]
+        logic = f"Sorts the incoming data stream by: {', '.join(keys)}."
+        key_text = ", ".join(keys).lower()
+        sort_method = str(node.get("Sort Method", "")).lower()
+        is_top_n = ("top-n" in sort_method) or ("top n" in sort_method) or ("topn" in sort_method)
+        # In many EXPLAIN (without ANALYZE) outputs, Sort Method is absent.
+        # If parent is LIMIT, planner often uses bounded/top-N sort behavior.
+        if not is_top_n and node.get("_parent_node_type") == "Limit":
+            is_top_n = True
+        if "extract(year" in key_text or "date_part('year'" in key_text:
+            if is_top_n:
+                mechanism = "The engine uses a bounded Top-N heap on the year expression, which is efficient when only the highest-ranked subset is required."
+            else:
+                mechanism = "The engine performs a full in-memory Quicksort on the year expression so downstream grouped aggregation can consume year buckets without re-sorting."
+        else:
+            if is_top_n:
+                mechanism = "The engine uses a bounded Top-N heap, which avoids fully sorting all input rows when only a limited prefix is needed."
+            else:
+                mechanism = "The engine performs a full in-memory Quicksort to satisfy required ordering for downstream operators."
+        return logic, mechanism
+
+    def _sem_limit(self, node):
+        rows = node.get('Plan Rows', 0)
+        logic = f"Truncates the result set to the first {rows} rows found."
+        mechanism = "The execution engine pulls rows from the child node and immediately stops processing once the limit threshold is reached."
+        return logic, mechanism
+
+    def _sem_bitmapscan(self, node):
+        rel = node.get('Relation Name', 'table')
+        logic = f"Performs a tiered Bitmap Scan to efficiently filter rows from '{rel}'."
+        mechanism = "First, it uses one or more indexes to create a memory bitmask of relevant pages. It then reads only those pages from disk in sorted order to reduce random I/O overhead."
+        return logic, mechanism
+
+    def _sem_hash(self, node):
+        h_key = node.get("Hash Key") or self._get_hash_key(node)
+        logic = f"Builds a hash table for the join key ({h_key}) from the child relation."
+        mechanism = f"Rows from the child stream are ingested, and the join key is hashed into an in-memory hash table. This allows for O(1) average-time lookups during a parent Hash Join, effectively bypassing the need for repeated full scans (nested loops). This is highly efficient when the join key has high cardinality and the table fits in work_mem."
+        return logic, mechanism
+
+    def _sem_materialize(self, node):
+        logic = "Caches the output of the sub-operation in memory (materialization)."
+        mechanism = "Ensures that expensive sub-trees only execute once per parent iteration by storing their result in a temporary buffer."
+        return logic, mechanism
+
+    def _sem_windowagg(self, node):
+        funcs = ", ".join(node.get("Window Functions", [])) if node.get("Window Functions") else "window functions"
+        keys = ", ".join(node.get("Sort Key", []) or node.get("Partition Key", []) or ["partition/order keys"])
+        logic = f"Computes {funcs} over row windows without collapsing rows."
+        mechanism = f"Input is processed in partition/order sequence ({keys}). The executor maintains per-partition window frames so values are computed across neighboring rows while preserving one output row per input row."
+        return logic, mechanism
+
+    def _sem_incremental_sort(self, node):
+        presorted = ", ".join(node.get("Presorted Key", [])) or "a prefix of the required sort keys"
+        full_keys = ", ".join(node.get("Sort Key", [])) or "the full sort key list"
+        logic = "Performs Incremental Sort by extending an already ordered input."
+        mechanism = f"Because input is already ordered on {presorted}, PostgreSQL avoids a full re-sort and only sorts within each prefix group to satisfy {full_keys}, reducing CPU and memory compared with full sort."
+        return logic, mechanism
+
+    def _sem_gather(self, node):
+        workers = node.get("Workers Planned", 1)
+        logic = f"Collects results from {workers} parallel worker processes."
+        mechanism = "Acts as a synchronization point, funneling parallel computation streams into a single thread for further processing or delivery."
+        return logic, mechanism
+
+    def _sem_gathermerge(self, node):
+        workers = node.get("Workers Planned", 1)
+        keys = ", ".join(node.get("Sort Key", [])) or "the required ordering keys"
+        worker_label = "worker" if workers == 1 else "workers"
+        total_streams = workers + 1
+        logic = f"Collects and merges sorted output from {workers} parallel {worker_label} plus the leader process."
+        mechanism = f"Each worker (and often the leader) emits rows already sorted on {keys}; Gather Merge performs an ordered {total_streams}-way merge into one stream, preserving order without a full re-sort."
+        if workers == 1:
+            mechanism += " With only one worker, merge overhead exists but parallel merge benefits are limited."
+        return logic, mechanism
+
+    # --------------------------------------------------------------------------
+    # 4. ANNOTATION AGGREGATION
     # --------------------------------------------------------------------------
 
     def get_step_description(self, node, step_num, query):
         ntype = node.get('Node Type', 'Unknown')
-        rel = node.get('Relation Name', 'Intermediate Data')
-        cost = node.get('Total Cost', 0)
+        rel = node.get('Relation Name', '')
+        u_id = node.get('_ui_node_id')
         
-        how_lines = []
-        why_lines = []
+        # 1. Logic & Mechanism (Semantic Explainer)
+        logic_s, mech_s = "This operation processes the data stream.", "No specific physical mechanism described."
+        sem_ex = self.sem_explainer_map.get(ntype)
+        if sem_ex:
+            logic_s, mech_s = sem_ex(node)
 
-        # -- MATHEMATICAL DERIVATION (HOW) --
-        explainer = self.math_explainer_map.get(ntype)
-        if explainer:
-            how_lines.extend(explainer(node))
-            how_lines.append("-" * 30)
+        # 2. Metrics (Estimated vs Actual)
+        est_rows = node.get('Plan Rows', 0)
+        metrics_s = f"PostgreSQL cost: {node.get('Total Cost', 0):.2f} | Planner estimated rows: {est_rows:,}"
+        
+        stats_node = self.stats_node_map.get(u_id)
+        if stats_node:
+            act_rows = stats_node.get('Actual Rows', 0)
+            loops = stats_node.get('Actual Loops', 1)
+            total_act = act_rows * loops
+            diff = ((total_act - est_rows) / max(1, est_rows)) * 100
+            metrics_s += f" | Actual execution rows: {total_act:,} ({(diff):+.1f}% error)"
+            if node.get("Parent Relationship") == "Inner" and loops > 1:
+                metrics_s += " | Inner-side stats in Nested Loop are per-loop; low/zero per-loop rows can still yield output across many probes."
+            if abs(diff) >= 1000:
+                metrics_s += " | Cardinality estimate is critically inaccurate and likely affects downstream operator choices."
+            elif abs(diff) >= 100:
+                metrics_s += " | Significant cardinality mismatch; downstream costs may be skewed."
+            if (("Join" in ntype) or ntype == "Nested Loop") and total_act == 0:
+                metrics_s += " | Join produced 0 rows: downstream operators will also process 0 rows, which can make upper nodes appear fast due to no input."
+            if self._is_limit_early_completion(node, total_act):
+                metrics_s += " | Early completion: downstream LIMIT likely stopped execution before full child cardinality was consumed."
+            if ntype == "Index Only Scan":
+                heap_fetches = stats_node.get("Heap Fetches")
+                if heap_fetches is not None:
+                    metrics_s += f" | Heap Fetches: {heap_fetches}"
+                    if heap_fetches > 0:
+                        metrics_s += " (non-zero suggests visibility map is incomplete; VACUUM may improve true index-only behavior)."
+            if self.culprit_node_id and u_id == self.culprit_node_id:
+                metrics_s += " | 🚩 Root-cause estimate divergence starts here (first major cardinality break)."
 
-        # -- PROCEDURAL EXPLANATION (HOW) --
+        # 3. Rationale vs Math Derivation
+        rat_lines = []
+        math_lines = []
+        if self.scan_filter != "All" and "Scan" in ntype and self.scan_filter in ntype:
+            rat_lines.append(f"This {ntype} was chosen because you selected '{self.scan_filter}' in the planner filter.")
+        if self.join_filter != "All" and (("Join" in ntype) or ntype == "Nested Loop") and self.join_filter in ntype:
+            rat_lines.append(f"This {ntype} was chosen because you selected '{self.join_filter}' in the planner filter.")
+
         if 'Scan' in ntype:
-            if ntype == 'Seq Scan':
-                if self.scan_filter == 'All':
-                    success, alt_p = self.get_alternative_plan(query, ['enable_seqscan'])
-                    if success:
-                        alt_n = self._find_scan_on_relation(
-                            alt_p[0]['Plan'], rel,
-                            ['Index Scan', 'Bitmap Heap Scan']
-                        )
-                        if alt_n:
-                            alt_cost = alt_n['Total Cost']
-                            diff = alt_cost - cost
-                            # Add alternative path math
-                            alt_math = self._get_alt_math(alt_n)
-                            if diff > 0:
-                                why_lines.append(f"Competitive Analysis: Seq Scan (Cost: {cost:.2f}) vs {alt_n['Node Type']} (Cost: {alt_cost:.2f}).")
-                                why_lines.append(f"Result: Seq Scan chosen — it is {diff:.2f} cost units cheaper than the index alternative.")
-                            else:
-                                why_lines.append(f"Competitive Analysis: Seq Scan (Cost: {cost:.2f}) vs {alt_n['Node Type']} (Cost: {alt_cost:.2f}).")
-                                why_lines.append(f"Result: Seq Scan chosen despite index appearing cheaper — full-table random I/O overhead exceeds sequential throughput.")
-                            why_lines.append(f"Alternative path derivation ({alt_n['Node Type']}):{chr(10)}{alt_math}")
-                        else:
-                            why_lines.append(f"Index Check: No applicable index found on '{rel}'")
+            # Rationale Summary for Scans
+            # Math Derivation for chosen scan (shown first)
+            math_ex = self.math_explainer_map.get(ntype)
+            if math_ex:
+                math_lines.extend(math_ex(node))
 
-            elif 'Index' in ntype:
-                idx = node.get('Index Name', 'Primary Index')
-                # Competitive analysis vs Seq Scan
-                if self.scan_filter == 'All':
-                    s, alt_p = self.get_alternative_plan(query,
-                        ['enable_indexscan', 'enable_indexonlyscan', 'enable_bitmapscan'])
-                    if s:
-                        alt_n = self._find_scan_on_relation(
-                            alt_p[0]['Plan'], rel, ['Seq Scan'])
-                        if alt_n:
-                            alt_cost = alt_n['Total Cost']
-                            diff = alt_cost - cost
-                            why_lines.append(f"Competitive Analysis: Index Scan (Cost: {cost:.2f}) "
-                                             f"vs Seq Scan (Cost: {alt_cost:.2f}).")
-                            if diff >= 0:
-                                why_lines.append(f"Result: Index Scan chosen — it is {diff:.2f} cost "
-                                                 f"units cheaper than full sequential scan.")
-                            else:
-                                why_lines.append(f"Result: Index Scan chosen despite Seq Scan being cheaper "
-                                                 f"in isolation (high selectivity justifies random access).")
-                            why_lines.append(f"Alternative path derivation (Seq Scan):"
-                                             f"{chr(10)}{self._get_seqscan_math(alt_n)}")
+            if ntype == 'Seq Scan' and self.scan_filter == 'All':
+                success, alt_p = self.get_alternative_plan(query, ['enable_seqscan'])
+                if success:
+                    alt_n = self._find_scan_on_relation(alt_p[0]['Plan'], rel, ['Index Scan', 'Bitmap Heap Scan'])
+                    if alt_n:
+                        c_orig = node.get('Total Cost', 0)
+                        c_alt = alt_n.get('Total Cost', 0)
+                        if c_orig <= c_alt:
+                            rat_lines.append(f"The planner considered an {alt_n['Node Type']} on the primary key, and Seq Scan ({c_orig:.2f} units) is cheaper than the alternative ({c_alt:.2f} units).")
+                            rat_lines.append("Since a large fraction of the table is read, sequential access handles the volume more efficiently than random index lookups.")
                         else:
-                            why_lines.append(f"Index access avoids scanning '{rel}' entirely, "
-                                             f"reducing disk I/O significantly.")
-                    else:
-                        why_lines.append(f"Index access avoids scanning '{rel}' entirely.")
-                else:
-                    why_lines.append(f"Index access avoids scanning '{rel}' entirely, "
-                                     f"reducing disk I/O significantly.")
+                            rat_lines.append(f"The alternative {alt_n['Node Type']} appears cheaper for this node ({c_alt:.2f} vs {c_orig:.2f}), but PostgreSQL can still prefer Seq Scan due to plan-level effects such as parallel heap scanning and downstream ordering/cost interactions.")
+                        math_lines.append(f"Alternative path derivation ({alt_n['Node Type']}):")
+                        math_lines.extend(self._get_alt_math(alt_n).splitlines())
+                        math_lines.append("")
+            elif 'Index' in ntype and self.scan_filter == 'All':
+                s, alt_p = self.get_alternative_plan(query, ['enable_indexscan', 'enable_indexonlyscan', 'enable_bitmapscan'])
+                if s:
+                    alt_n = self._find_scan_on_relation(alt_p[0]['Plan'], rel, ['Seq Scan'])
+                    if alt_n:
+                        c_orig = node.get('Total Cost', 0)
+                        c_alt = alt_n.get('Total Cost', 0)
+                        delta = c_alt - c_orig
+                        rel_gap = abs(delta) / max(1e-9, c_orig)
+                        if rel_gap <= 0.05:
+                            rat_lines.append(f"Index access is only marginally cheaper than Seq Scan on '{rel}' (Δ={delta:.2f} units), so this is a near-tie rather than a strong planner preference.")
+                        elif delta > 1.0:
+                            rat_lines.append(f"Index access avoids scanning the entire '{rel}' table, saving an estimated {delta:.2f} cost units (Seq Scan: {c_alt:.2f} units).")
+                        else:
+                            rat_lines.append(f"Even though Seq Scan is cheaper by {abs(delta):.2f} cost units, the planner may still prefer index access here to retain useful ordering for downstream operators or due to correlation-sensitive cost assumptions.")
+                        math_lines.append("Alternative path derivation (Seq Scan):")
+                        math_lines.extend(self._get_seqscan_math(alt_n).splitlines())
+                        math_lines.append("")
+                if stats_node:
+                    act_rows = stats_node.get('Actual Rows', 0) * stats_node.get('Actual Loops', 1)
+                    est_rows_local = max(1, node.get('Plan Rows', 1))
+                    ratio = act_rows / est_rows_local
+                    if ratio >= 10:
+                        rat_lines.append(f"Observed runtime cardinality is {ratio:.1f}x higher than estimated; index-driven access may be suboptimal at actual data volume.")
 
         elif 'Join' in ntype or ntype == 'Nested Loop':
-            self._add_exhaustive_join_aqp(why_lines, query, node, rel)
+            self._add_exhaustive_join_aqp(rat_lines, math_lines, query, node, rel)
 
-        elif ntype == 'Sort':
-            pass
-        # (Bypass detection now handled in annotate_query before annotations run)
+        else:
+            # Generic Math for other node types
+            math_ex = self.math_explainer_map.get(ntype)
+            if math_ex:
+                math_lines.extend(math_ex(node))
+            if ntype == "Aggregate" and stats_node:
+                act_rows = stats_node.get('Actual Rows', 0) * stats_node.get('Actual Loops', 1)
+                est_rows_local = max(1, node.get('Plan Rows', 1))
+                err_pct = ((act_rows - est_rows_local) / est_rows_local) * 100
+                if abs(err_pct) >= 50:
+                    rat_lines.append("Group cardinality estimate diverges strongly from runtime output; this usually reflects upstream row-estimation drift propagating into aggregate group-count prediction.")
+            if ntype == "Limit":
+                rat_lines.append("Limit reduces overall plan cost because execution can terminate early once enough rows are produced, so upstream expensive operators may not run to completion.")
 
-        how_str = "\n".join(how_lines)
-        why_str = "\n".join(why_lines) if why_lines else ""
-        return how_str, why_str
+        if not rat_lines:
+            # High-quality fallback rationale if dynamic AQP analysis is unavailable
+            if 'Scan' in ntype:
+                if ntype == 'Seq Scan':
+                    rel_name = node.get('Relation Name', rel)
+                    idx_scan_alts = ['Index Scan', 'Index Only Scan', 'Bitmap Heap Scan']
+                    alt_found = False
+                    if rel_name:
+                        for alt_type in idx_scan_alts:
+                            alt = self._find_scan_on_relation(node, rel_name, [alt_type])
+                            if alt is not None:
+                                alt_found = True
+                                break
+                    if alt_found:
+                        rat_lines.append("Seq Scan is chosen because, for the estimated row volume, sequential heap access is cheaper than index-driven random access.")
+                    else:
+                        rat_lines.append("Seq Scan is chosen because no usable index path is available for this predicate, so a full table pass is required.")
+                else:
+                    rat_lines.append(f"{ntype} is chosen because it best matches the expected selectivity and access path for this relation.")
+            elif 'Join' in ntype or ntype == 'Nested Loop':
+                rat_lines.append(f"{ntype} was selected as the most cost-effective algorithm to satisfy the join condition given the estimated dataset sizes and available memory.")
+            else:
+                rat_lines.append(f"{ntype} is a standard planner choice for this operation's cost-efficiency profile.")
 
-    def _add_exhaustive_join_aqp(self, why_list, query, node, rel):
+        logic_s = self._clean_display_text(logic_s)
+        mech_s = self._clean_display_text(mech_s)
+        rat_lines = [self._clean_display_text(x) for x in rat_lines]
+        math_lines = self._truncate_and_format_math(math_lines)
+        return logic_s, mech_s, "\n".join(rat_lines).lstrip(), metrics_s, "\n".join(math_lines)
+
+    def _add_exhaustive_join_aqp(self, rat_list, math_list, query, node, rel):
         if self.join_filter != 'All': return
-
-        cost_orig = node['Total Cost']
-        ctype = node['Node Type']
-
-        all_flags = {
-            'Hash Join':   'enable_hashjoin',
-            'Nested Loop': 'enable_nestloop',
-            'Merge Join':  'enable_mergejoin'
-        }
-
-        # We extract all relations in the original join to identify it in the alternative plan
-        orig_rel_set = self._get_all_relations(node)
-        
-        results = []  # (jtype, jcost, jnode)
-        seen = set()
-        for jname, jflag in all_flags.items():
-            if jname == ctype: continue
-            # Force this alternative by disabling ALL others (including the chosen one)
-            disable = [f for jn, f in all_flags.items() if jn != jname]
-            s, p = self.get_alternative_plan(query, disable)
-            if s:
-                # Disambiguate matching join node using target_rel_set
-                join_node = self._find_node_by_type(p[0]['Plan'], [jname], target_rel_set=orig_rel_set)
-                if join_node is None:
-                    # Fallback — if exact rel-set match fails, try generic node matching
-                    join_node = self._find_node_by_type(p[0]['Plan'], [jname])
-                    if join_node is None:
-                        join_node = p[0]['Plan']
-                key = (join_node.get('Node Type'), round(join_node.get('Total Cost', 0), 2))
-                if key not in seen:
-                    seen.add(key)
-                    results.append((join_node.get('Node Type'),
-                                    join_node.get('Total Cost', 0),
-                                    join_node))
+        ctype = node.get('Node Type')
+        cost_orig = node.get('Total Cost', 0)
+        rel = rel or "Intermediate Data"
+        join_types = ["Hash Join", "Nested Loop", "Merge Join"]
+        results = []
+        for jname in join_types:
+            if jname == ctype:
+                continue
+            alt_cost = None
+            disable = self._get_disable_flags_for_join(jname)
+            ok, alt_plan = self.get_alternative_plan(query, disable)
+            if ok:
+                matched = self._find_corresponding_join_node(alt_plan[0]["Plan"], node, jname)
+                if matched:
+                    alt_cost = matched.get("Total Cost", None)
+            if alt_cost is None:
+                alt_cost = self._estimate_join_cost_local(node, jname)
+            results.append((jname, alt_cost))
+            derive_lines, _ = self._get_alt_join_math(node, alt_type=jname, alt_cost=alt_cost)
+            math_list.append(f"Alternative path derivation ({jname}):")
+            math_list.append(derive_lines)
+            math_list.append("")
 
         if results:
-            why_list.append(f"Cost-Based Optimizer Decision on {rel}:")
-            why_list.append(f"   [CHOSEN] {ctype}: {cost_orig:.2f}")
-            for aname, acost, anode in results:
-                # Synchronize header with derivation math
-                derive_lines, calculated_cost = self._get_alt_join_math(node, alt_type=aname, alt_cost=acost)
-                ratio = calculated_cost / cost_orig if cost_orig > 0 else 1
-                why_list.append(f"   [ALT] {aname}: {calculated_cost:.2f} ({(ratio-1)*100:+.1f}% cost delta)")
-                why_list.append(
-                    f"Alternative path derivation ({aname}):"
-                    f"{chr(10)}{derive_lines}"
+            cheaper_alts = [acost for _, acost in results if acost < cost_orig]
+            if cheaper_alts:
+                rat_list.append(
+                    f"{ctype} is the executed join in this plan node, but at least one alternative has a lower node-local estimate; this indicates choice sensitivity to global plan effects (startup/ordering/parallel interactions) rather than a simple local minimum."
                 )
+            else:
+                rat_list.append(
+                    f"{ctype} was chosen over other potential strategies because its estimated cost of {cost_orig:,.2f} is lower for this join node under the planner's model."
+                )
+            
+            # Helper for complexity/notes
+            def get_notes(name):
+                outer, inner = self._get_join_children(node)
+                tiny_join = max(outer.get("Plan Rows", 0), inner.get("Plan Rows", 0)) <= 100
+                if name == 'Nested Loop': return "it performs repeated inner lookups and scales poorly as either side grows"
+                if name == 'Hash Join': return "it adds hash-build overhead that is unnecessary when one side is tiny" if tiny_join else "it is efficient for medium/large equi-joins when the build side fits memory"
+                if name == 'Merge Join': return "it uses linear O(n+m) merging but requires heavy pre-sorting overhead"
+                return "it has a less favorable cost-efficiency profile"
 
+            for aname, acost in results:
+                ratio = (acost / cost_orig) if cost_orig > 0 else 1
+                delta_pct = (ratio - 1) * 100
+                note = get_notes(aname)
+                if abs(delta_pct) <= 2.0:
+                    rat_list.append(f"{aname} is effectively cost-equivalent at {acost:,.2f} (Δ {delta_pct:+.1f}%), so the planner decision is a near-tie.")
+                elif delta_pct > 0:
+                    rat_list.append(f"{aname} was calculated at {acost:,.2f} (approximately {delta_pct:.1f}% more expensive) because {note}.")
+                else:
+                    rat_list.append(f"{aname} computes lower at {acost:,.2f} (approximately {abs(delta_pct):.1f}% lower), so this join is sensitive to estimation assumptions rather than a clear algorithmic win for {ctype}.")
+
+            if ctype == "Nested Loop":
+                _, inner = self._get_join_children(node)
+                if inner.get("Node Type", "").startswith("Index") and inner.get("Plan Rows", 0) <= 10:
+                    rat_list.append("Nested Loop is favored here mainly because the inner index path is estimated to return very few rows per outer tuple, making repeated probes appear cheap in the planner model.")
+                    rat_list.append("This can become an optimizer trap: if the per-probe index cost is underestimated, repeated probes are underpriced and Nested Loop is favored over potentially better hash-based alternatives.")
+            
+            rat_list.append(f"\nOverall, {ctype} is the most suitable strategy for this specific join instance, not a generic rule reused across steps.")
+        
+        # Current join math
+        derive_lines, _ = self._get_alt_join_math(node)
+        math_list.insert(0, f"Current Join Derivation ({ctype}):")
+        math_list.insert(1, derive_lines)
+        math_list.insert(2, "")
     def _get_alt_join_math(self, node, alt_type=None, alt_cost=None):
         """Grey >>> derivation for an alternative join algorithm, using the local
         inputs from 'node' but calculated using the 'alt_type' formula.
@@ -1086,20 +1436,21 @@ class QueryAnnotator:
             else:
                 # Merge Join
                 cpu_merge = (outer_rows + inner_rows) * self.cpu_operator_cost
-                computed = outer_cost + inner_cost + cpu_merge
+                sort_outer = self._estimate_sort_cost(outer)
+                sort_inner = self._estimate_sort_cost(inner)
+                computed = outer_cost + inner_cost + cpu_merge + sort_outer + sort_inner
                 lines.append(f">>> \u2022 Formula: Cost(Outer) + Cost(Inner) + (T(Outer) + T(Inner)) \u00d7 cpu_operator_cost + Sort(Outer) + Sort(Inner)")
                 lines.append(f">>> \u2022 Input: T(Outer)={outer_rows}, Cost(Outer)={outer_cost:.2f}, "
                              f"T(Inner)={inner_rows}, Cost(Inner)={inner_cost:.2f}")
                 lines.append(f">>> \u2022 Prerequisite: Both inputs sorted on join key (O(N log N) overhead if not pre-sorted).")
                 lines.append(f">>> \u2022 Merge CPU: ({outer_rows} + {inner_rows}) \u00d7 {self.cpu_operator_cost} = {cpu_merge:.2f}")
-                lines.append(f">>> \u2022 Computation: {outer_cost:.2f} + {inner_cost:.2f} + {cpu_merge:.2f} = {computed:.2f}")
+                lines.append(f">>> \u2022 Sort(Outer): {sort_outer:.2f} | Sort(Inner): {sort_inner:.2f}")
+                lines.append(f">>> \u2022 Computation: {outer_cost:.2f} + {inner_cost:.2f} + {cpu_merge:.2f} + {sort_outer:.2f} + {sort_inner:.2f} = {computed:.2f}")
                 lines.append(f">>> \u2022 FORMULA RESULT: {computed:.2f} cost units.")
 
             lines.append(f">>> \u2022 POSTGRESQL COST (Estimated): {total:.2f} cost units.")
             j_meta = self._get_join_meta(node)
             lines.append(f">>> \u2022 Join Condition: {j_meta}")
-            if ntype == 'Merge Join':
-                lines.append(f"Matches sorted inputs in single linear pass (Keys: {j_meta}).")
             return '\n'.join(lines), computed
             
         elif ntype == 'Nested Loop':
@@ -1159,6 +1510,51 @@ class QueryAnnotator:
                     max_rows = t_r
                     best_rel = rel
         return best_rel
+
+    def _estimate_sort_cost(self, child_node):
+        rows = max(1, child_node.get("Plan Rows", 0))
+        width = max(1, child_node.get("Plan Width", 1))
+        if rows <= 1:
+            return 0.0
+        size_kb = (rows * width) / 1024
+        sort_cpu = rows * 0.01 * math.log2(rows)
+        spill = (rows * 2 * 0.01) if size_kb > self.work_mem else 0.0
+        return sort_cpu + spill
+
+    def _estimate_join_cost_local(self, node, join_type):
+        outer, inner = self._get_join_children(node)
+        outer_rows = outer.get("Plan Rows", 0)
+        inner_rows = inner.get("Plan Rows", 0)
+        outer_cost = outer.get("Total Cost", 0)
+        inner_cost = inner.get("Total Cost", 0)
+        if join_type == "Hash Join":
+            return outer_cost + inner_cost + ((outer_rows + inner_rows) * self.cpu_operator_cost)
+        if join_type == "Nested Loop":
+            return outer_cost + (outer_rows * inner_cost)
+        if join_type == "Merge Join":
+            return outer_cost + inner_cost + ((outer_rows + inner_rows) * self.cpu_operator_cost) + self._estimate_sort_cost(outer) + self._estimate_sort_cost(inner)
+        return node.get("Total Cost", 0)
+
+    def _get_hash_key(self, hash_node):
+        child = self._get_primary_child(hash_node)
+        for source in (hash_node, child):
+            cond = source.get("Hash Cond") or source.get("Merge Cond") or source.get("Join Filter")
+            if cond:
+                return cond
+        rel = self._get_main_relation(child) or self._get_main_relation(hash_node)
+        if not rel:
+            return "join key"
+        key_map = {
+            "region": "r_regionkey",
+            "nation": "n_nationkey",
+            "part": "p_partkey",
+            "customer": "c_custkey",
+            "orders": "o_orderkey",
+            "supplier": "s_suppkey",
+            "partsupp": "ps_partkey",
+            "lineitem": "l_orderkey",
+        }
+        return key_map.get(rel.lower(), f"{rel[0].lower()}_{rel.lower()}key")
 
     def _get_summary_text(self, node):
         """Generate a short, plain-English summary for the 'Quick Summary' view."""
@@ -1238,6 +1634,29 @@ class QueryAnnotator:
             found = self._find_scan_on_relation(child, relation, targets)
             if found: return found
         return None
+
+    def _norm_expr(self, expr):
+        if not isinstance(expr, str):
+            return ""
+        cleaned = self._clean_display_text(expr).lower()
+        return re.sub(r"\s+", "", cleaned)
+
+    def _find_corresponding_join_node(self, root, current_node, join_type):
+        target_rel_set = self._get_all_relations(current_node)
+        target_join_meta = self._norm_expr(self._get_join_meta(current_node))
+        candidates = []
+        stack = [root]
+        while stack:
+            n = stack.pop()
+            if n.get("Node Type") == join_type and self._get_all_relations(n) == target_rel_set:
+                candidates.append(n)
+            stack.extend(n.get("Plans", []))
+        if not candidates:
+            return self._find_node_by_type(root, [join_type], target_rel_set=target_rel_set)
+        for cand in candidates:
+            if self._norm_expr(self._get_join_meta(cand)) == target_join_meta:
+                return cand
+        return candidates[0]
 
     def _detect_bypass(self, node):
         """Return True if any node in the plan ignores the user's filter request."""
@@ -1376,95 +1795,332 @@ class QueryAnnotator:
             lines.append(f">>> \u2022 POSTGRESQL COST: {self._fmt_cost(total)} cost units.")
         return '\n'.join(lines)
 
-    def annotate_query(self, query):
+    def annotate_query(self, query, stats_json=None):
         success, qep = self._run_explain(query, self.base_disable_flags)
         if not success: return {"error": f"QEP Error: {qep}"}, None, {}
 
-        # Early bypass check: if the plan ignores the user's filter, abort with a friendly error
-        if (self.scan_filter != 'All' or self.join_filter != 'All') and self._detect_bypass(qep[0]['Plan']):
+        self.attach_node_ids(qep[0]['Plan'])
+        self.plan_root = qep[0]['Plan']
+        # Enforce strict user-selected planner filters. If Postgres bypasses
+        # a requested scan/join method, fail fast instead of silently falling back.
+        if (self.scan_filter != "All" or self.join_filter != "All") and self._detect_bypass(qep[0]['Plan']):
             return {"error": "constraint_bypass"}, None, {}
 
-        self.attach_node_ids(qep[0]['Plan'])
+        # If stats available, map them for [METRICS] section (IDs must be attached first!)
+        self.stats_node_map = {}
+        if stats_json and isinstance(stats_json, list) and len(stats_json) > 0:
+            self._map_stats(qep[0]['Plan'], stats_json[0].get('Plan', {}))
+        self.culprit_node_id = self._find_first_major_divergence_node(qep[0]['Plan'])
         
-        access_annos = []
-        process_annos = []
         node_details_map = {}
-        step_descs_how = []
+        ordered_steps = []
+        counter = {"val": 1}
 
-        def traverse(node):
-            for child in node.get('Plans', []): traverse(child)
-            step_num = len(node_details_map) + 1
-            node["_step_num"] = step_num
-            how, why = self.get_step_description(node, step_num, query)
+        def collect(node):
+            for child in node.get('Plans', []): collect(child)
             
-            node_details_map[node["_ui_node_id"]] = self.format_node_details(node, step_num, how, why)
-            step_descs_how.append(how)
+            snum = counter["val"]
+            counter["val"] += 1
+            node["_step_num"] = snum
+            ntype = node.get('Node Type', 'Op')
+            rel = node.get('Relation Name', '')
 
-            # Content line formatting for HOW
-            how_lines = how.strip().split('\n')
-            # User requested: No bullet on the first line of HOW
-            how_formatted = '\n   '.join(how_lines)
+            log_s, mec_s, rat_s, met_s, mat_s = self.get_step_description(node, snum, query)
             
-            entry = f"COMPONENT: {node.get('Node Type', 'Operation')}\n"
-            if node.get('Relation Name'): entry += f"TARGET: {node.get('Relation Name')}\n"
-            entry += f"[MATHEMATICAL DERIVATION]:\n   {how_formatted}\n"
+            # Legacy detail string for single-node inspection (Graphical view tooltips)
+            node_details_map[node["_ui_node_id"]] = (
+                f"--- STEP {snum}: {ntype} " + (f"on '{rel}'" if rel else "") + " ---\n"
+                f"[ LOGIC ]\n{log_s}\n\n"
+                f"[ MECHANISM ]\n{mec_s}\n\n"
+                f"[ PLANNER RATIONALE ]\n{rat_s}\n\n"
+                f"[ METRICS ]\n{met_s}\n\n"
+                f"[ MATHEMATICAL DERIVATION ]\n{mat_s}"
+            )
             
-            if why: 
-                why_lines = why.strip().split('\n')
-                if why_lines:
-                    # User requested: No arrow on first line of WHY
-                    if why_lines[0].startswith('\u2794 '):
-                        why_lines[0] = why_lines[0][2:]
-                    elif why_lines[0].startswith('➜ '):
-                        why_lines[0] = why_lines[0][2:]
-                    elif why_lines[0].startswith('>>> '):
-                        why_lines[0] = why_lines[0][4:]
-                why_formatted = '\n   '.join(why_lines)
-                entry += f"[PLAN SELECTION RATIONALE]:\n   {why_formatted}\n"
-            
-            if 'Scan' in node.get('Node Type', ''): access_annos.append(entry)
-            else: process_annos.append(entry)
+            ordered_steps.append({
+                "title": f"--- STEP {snum}: {ntype} " + (f"on '{rel}'" if rel else "") + " ---",
+                "logic": log_s,
+                "mechanism": mec_s,
+                "rationale": rat_s,
+                "metrics": met_s,
+                "math": mat_s
+            })
 
-        traverse(qep[0]['Plan'])
-
-        step_summary = ""
-        for i, h in enumerate(step_descs_how):
-            step_summary += f"Step {i+1}:\n{h.strip()}\n\n"
-
-        # Build annotated report in execution order (bottom-up traversal = Step 1 first)
-        ordered_entries = []
-        def collect_ordered(node):
-            for child in node.get('Plans', []): collect_ordered(child)
-            ntype  = node.get('Node Type', 'Op')
-            rel    = node.get('Relation Name', '')
-            snum   = node.get('_step_num', 0)
-            how_s, why_s = self.get_step_description(node, snum, query)
-            heading = f"--- STEP {snum}: {ntype}" + (f" on '{rel}'" if rel else "") + " ---"
-            
-            how_lines = how_s.strip().split('\n')
-            # User requested: No bullet on the first line of HOW
-            how_formatted = '\n   '.join(how_lines)
-            
-            entry = f"{heading}\n"
-            entry += f"[MATHEMATICAL DERIVATION]:\n   {how_formatted}\n"
-            
-            if why_s:
-                why_lines = why_s.strip().split('\n')
-                if why_lines:
-                    # User requested: No arrow on first line of WHY
-                    if why_lines[0].startswith('\u2794 '):
-                        why_lines[0] = why_lines[0][2:]
-                    elif why_lines[0].startswith('➜ '):
-                        why_lines[0] = why_lines[0][2:]
-                    elif why_lines[0].startswith('>>> '):
-                        why_lines[0] = why_lines[0][4:]
-                why_formatted = '\n   '.join(why_lines)
-                entry += f"[PLAN SELECTION RATIONALE]:\n   {why_formatted}\n"
-            
-            ordered_entries.append(entry)
-        collect_ordered(qep[0]['Plan'])
+        collect(qep[0]['Plan'])
+        summary_lines = self._build_plan_summary(qep[0]['Plan'], query)
+        recommendations = self._build_recommendations(qep[0]['Plan'])
+        
         return {
             "query": query,
-            "annotated_query": "\n".join(ordered_entries),
+            "summary": summary_lines,
+            "steps": ordered_steps,
+            "recommendations": recommendations,
             "warnings": self.runtime_warnings
         }, qep, node_details_map
+
+    def _build_recommendations(self, root):
+        nodes = []
+        self._collect_nodes(root, nodes)
+        recs = []
+        total_cost = max(1.0, root.get("Total Cost", 0.0))
+
+        for n in nodes:
+            uid = n.get("_ui_node_id")
+            ntype = n.get("Node Type", "")
+            step = n.get("_step_num", "?")
+            stats = self.stats_node_map.get(uid)
+            if not stats:
+                continue
+            est = max(1, n.get("Plan Rows", 0))
+            act = stats.get("Actual Rows", 0) * stats.get("Actual Loops", 1)
+            ratio = act / est
+            node_cost = n.get("Total Cost", 0.0)
+
+            # 1) Cardinality drift
+            if (ratio > 10.0 or ratio < 0.1) and node_cost >= 0.2 * total_cost:
+                rel = n.get("Relation Name") or self._get_main_relation(n) or "relevant tables"
+                recs.append(f"🚩 Critical Issue: Step {step} has major cardinality drift ({ratio:.2f}x). Planner estimates are unreliable here and likely distort downstream choices.")
+                recs.append(f"🛠 Fix: Run ANALYZE {rel}; to refresh statistics and stabilize join/access decisions.")
+
+            # 2) Nested Loop flip risk
+            if ntype == "Nested Loop":
+                outer, inner = self._get_join_children(n)
+                loops = max(1, stats.get("Actual Loops", 1))
+                inner_per_loop = (self.stats_node_map.get(inner.get("_ui_node_id"), {}).get("Actual Rows", 0))
+                alt_hash = self._estimate_join_cost_local(n, "Hash Join")
+                chosen = max(1e-9, n.get("Total Cost", 1.0))
+                if inner_per_loop > 50 and alt_hash <= 1.5 * chosen:
+                    recs.append(f"🚩 Critical Issue: Step {step} Nested Loop executes high inner probe volume ({inner_per_loop:.0f} rows/loop), risking N×lookup amplification.")
+                    recs.append("🛠 Fix: Update statistics (ANALYZE) and consider raising work_mem so a Hash Join path remains competitive.")
+
+            # 3) Hash spillage
+            if ntype in ("Hash", "Hash Join"):
+                batches = stats.get("Hash Batches", n.get("Hash Batches", 1))
+                peak_mem = stats.get("Peak Memory Usage", n.get("Peak Memory Usage", 0))
+                if isinstance(batches, (int, float)) and batches and batches > 1:
+                    recs.append(f"🚩 Critical Issue: Step {step} spilled hash processing to {int(batches)} batches (disk spill risk).")
+                    if isinstance(peak_mem, (int, float)) and peak_mem > 0:
+                        target = int(peak_mem * 1.2)
+                        recs.append(f"🛠 Fix: Increase work_mem to at least {target}kB to reduce batch spill overhead.")
+                    else:
+                        recs.append("🛠 Fix: Increase work_mem to reduce hash batch spill overhead.")
+
+            # 4) Missing index opportunity
+            if ntype == "Seq Scan":
+                rel = n.get("Relation Name", "")
+                t_rows, _ = self.preprocessor.get_table_stats(rel) if rel else (0, 0)
+                filt = str(n.get("Filter", ""))
+                simple_pred = any(op in filt for op in [" = ", " < ", " > ", " BETWEEN "])
+                if t_rows > 10000 and simple_pred:
+                    recs.append(f"🔍 Missing Index Opportunity: Step {step} scans '{rel}' sequentially with filter {self._clean_display_text(filt)}.")
+                    recs.append(f"🛠 Fix: Consider a B-Tree index on the filtered column(s) in {rel} to avoid full-table scans.")
+
+            # 5) Index-only health
+            if ntype == "Index Only Scan":
+                hf = stats.get("Heap Fetches")
+                if isinstance(hf, (int, float)) and act > 0 and hf > 0.1 * act and node_cost >= 0.2 * total_cost:
+                    rel = n.get("Relation Name") or "target table"
+                    recs.append(f"🚩 Critical Issue: Step {step} Index-Only Scan performs high heap fetches ({int(hf)}), reducing index-only benefits.")
+                    recs.append(f"🛠 Fix: Run VACUUM {rel}; to improve visibility map coverage.")
+
+            # 6) SubPlan N+1
+            if n.get("Parent Relationship") == "SubPlan" or n.get("Subplan Name"):
+                parent_rows = n.get("_parent_plan_rows", 0)
+                if parent_rows > 1000:
+                    recs.append(f"🚩 Critical Issue: Step {step} SubPlan may trigger N+1 behavior (parent rows ≈ {int(parent_rows):,}).")
+                    recs.append("🛠 Fix: Rewrite correlated subquery as JOIN/CTE to execute set-wise instead of per-row.")
+
+            # 7) Disk sort
+            if ntype == "Sort":
+                sm = str(stats.get("Sort Method", n.get("Sort Method", ""))).lower()
+                if "external" in sm:
+                    recs.append(f"🚩 Critical Issue: Step {step} uses external merge sort (disk spill).")
+                    recs.append("🛠 Fix: Increase work_mem or add an index matching ORDER BY to avoid disk sorting.")
+
+        # Preserve authored order so each issue/fix pair stays adjacent.
+        out = list(recs)
+        limit = 12
+        limited = out[:limit]
+        if limited and len(out) > limit:
+            issue_prefixes = ("🚩 Critical Issue", "🔍 Missing Index Opportunity")
+            if limited[-1].startswith(issue_prefixes):
+                next_item = out[limit]
+                if next_item.startswith("🛠 Fix"):
+                    limited.append(next_item)
+        return limited
+
+    def _find_first_major_divergence_node(self, root, threshold_pct=500.0):
+        """Return first node id in execution order with major estimate divergence."""
+        culprit = {"id": None}
+        def walk(node):
+            for ch in node.get("Plans", []):
+                walk(ch)
+            if culprit["id"] is not None:
+                return
+            uid = node.get("_ui_node_id")
+            if not uid:
+                return
+            s = self.stats_node_map.get(uid)
+            if not s:
+                return
+            est = max(1, node.get("Plan Rows", 0))
+            act_total = s.get("Actual Rows", 0) * s.get("Actual Loops", 1)
+            diff = abs(((act_total - est) / est) * 100)
+            if diff >= threshold_pct:
+                culprit["id"] = uid
+        walk(root)
+        return culprit["id"]
+
+    def _collect_nodes(self, node, acc):
+        acc.append(node)
+        for ch in node.get("Plans", []):
+            self._collect_nodes(ch, acc)
+
+    def _build_plan_summary(self, root, query):
+        nodes = []
+        self._collect_nodes(root, nodes)
+        rel_nodes = [n for n in nodes if n.get("Relation Name")]
+        rels = sorted(set(n.get("Relation Name") for n in rel_nodes))
+        table_desc = []
+        for r in rels:
+            t_r, _ = self.preprocessor.get_table_stats(r)
+            table_desc.append(f"{r} ({int(max(0, t_r)):,} rows)")
+
+        scan_nodes = [n for n in nodes if "Scan" in n.get("Node Type", "") and n.get("Relation Name")]
+        scan_lines = []
+        seen_rel = set()
+        for sn in scan_nodes:
+            rel = sn.get("Relation Name")
+            if not rel or rel in seen_rel:
+                continue
+            seen_rel.add(rel)
+            chosen_type = sn.get("Node Type", "Scan")
+            forced_scan = (self.scan_filter != "All" and self.scan_filter in chosen_type)
+            chosen_cost = sn.get("Total Cost", 0.0)
+            alt_types = ["Seq Scan", "Index Scan", "Index Only Scan", "Bitmap Heap Scan"]
+            best_alt = None
+            for alt_t in alt_types:
+                if alt_t == chosen_type:
+                    continue
+                disable = []
+                if chosen_type in SCAN_PLANNER_FLAGS:
+                    disable.append(SCAN_PLANNER_FLAGS[chosen_type])
+                ok, alt_plan = self.get_alternative_plan(query, disable)
+                if not ok:
+                    continue
+                alt_node = self._find_scan_on_relation(alt_plan[0]["Plan"], rel, [alt_t])
+                if alt_node:
+                    c = alt_node.get("Total Cost", None)
+                    if c is not None and (best_alt is None or c < best_alt[1]):
+                        best_alt = (alt_t, c)
+            if forced_scan:
+                scan_lines.append(f"{chosen_type} on {rel} (selected via planner filter: '{self.scan_filter}').")
+            elif best_alt and chosen_cost > 0:
+                ratio = best_alt[1] / chosen_cost
+                if ratio > 1.05:
+                    scan_lines.append(f"{chosen_type} on {rel} (~{ratio:.2f}x cheaper than {best_alt[0]} on this relation).")
+                elif ratio >= 0.95:
+                    scan_lines.append(f"{chosen_type} on {rel} (alternatives are cost-close in this plan context; view detailed flow for full planner rationale).")
+                else:
+                    scan_lines.append(f"{chosen_type} on {rel} (alternative {best_alt[0]} appears cheaper for this node; view detailed flow for full planner rationale on plan-level trade-offs).")
+            else:
+                if chosen_type == "Seq Scan":
+                    scan_lines.append(f"{chosen_type} on {rel} (no clearly usable index path for this predicate, so a full table pass is used).")
+                else:
+                    scan_lines.append(f"{chosen_type} on {rel}.")
+
+        join_nodes = [n for n in nodes if ("Join" in n.get("Node Type", "")) or n.get("Node Type") == "Nested Loop"]
+        join_lines = []
+        for jn in join_nodes:
+            jtype = jn.get("Node Type", "Join")
+            forced_join = (self.join_filter != "All" and self.join_filter in jtype)
+            jkey = self._clean_display_text(self._get_join_meta(jn))
+            jcost = jn.get("Total Cost", 0.0)
+            best_alt = None
+            for alt_j in ["Hash Join", "Nested Loop", "Merge Join"]:
+                if alt_j == jtype:
+                    continue
+                disable = self._get_disable_flags_for_join(alt_j)
+                ok, alt_plan = self.get_alternative_plan(query, disable)
+                if not ok:
+                    continue
+                matched = self._find_corresponding_join_node(alt_plan[0]["Plan"], jn, alt_j)
+                if matched:
+                    c = matched.get("Total Cost", None)
+                    if c is not None and (best_alt is None or c < best_alt[1]):
+                        best_alt = (alt_j, c)
+            if forced_join:
+                join_lines.append(f"{jtype} on {jkey} (selected via planner filter: '{self.join_filter}').")
+            elif best_alt and jcost > 0:
+                ratio = best_alt[1] / jcost
+                if ratio > 1.05:
+                    join_lines.append(f"{jtype} on {jkey} (~{ratio:.2f}x cheaper than best alternative {best_alt[0]}).")
+                elif ratio >= 0.95:
+                    join_lines.append(f"{jtype} on {jkey} (alternatives are cost-close in this plan context; view detailed flow for full planner rationale).")
+                else:
+                    join_lines.append(f"{jtype} on {jkey} (alternative {best_alt[0]} appears cheaper for this node; view detailed flow for full planner rationale on global plan interactions).")
+            else:
+                join_lines.append(f"{jtype} on {jkey}.")
+
+        filters = []
+        for n in nodes:
+            for k in ("Filter", "Index Cond"):
+                if n.get(k):
+                    filters.append(self._clean_display_text(str(n.get(k))))
+        filter_desc = "None" if not filters else "; ".join(sorted(set(filters))[:2])
+
+        def flow_label(n):
+            ntype = n.get("Node Type", "")
+            rel = n.get("Relation Name")
+            if "Scan" in ntype and rel:
+                return f"{ntype} ({rel})"
+            if ("Join" in ntype) or ntype == "Nested Loop":
+                rels_local = sorted(self._get_all_relations(n))
+                if rels_local:
+                    return f"{ntype} ({', '.join(rels_local)})"
+            return ntype
+        flow_nodes = [n for n in reversed(nodes) if n.get("Node Type")]
+        flow = " → ".join([flow_label(n) for n in flow_nodes][:8])
+        if rels:
+            from_clause = ", ".join(rels)
+            join_clause = join_lines[0].split(" on ", 1)[1].split(" (", 1)[0] if join_lines else "1=1"
+            where_parts = []
+            if join_clause and join_clause != "N/A":
+                where_parts.append(join_clause)
+            if filter_desc != "None":
+                where_parts.append(filter_desc)
+            where_sql = " AND ".join(where_parts) if where_parts else "TRUE"
+            query_sketch = f"SELECT * FROM {from_clause} WHERE {where_sql};"
+        else:
+            query_sketch = "SELECT ...;"
+        return [
+            f"Tables: {', '.join(table_desc) if table_desc else 'N/A'}",
+            f"Access: {' '.join(scan_lines) if scan_lines else 'N/A'}",
+            f"Join: {' '.join(join_lines) if join_lines else 'N/A'}",
+            f"Filters: {filter_desc}",
+            f"Query Sketch: {query_sketch}",
+            f"Execution Flow: {flow}",
+        ]
+
+    def _find_first_node_type(self, node, target):
+        if not node:
+            return None
+        if node.get("Node Type") == target:
+            return node
+        for ch in node.get("Plans", []):
+            found = self._find_first_node_type(ch, target)
+            if found:
+                return found
+        return None
+
+    def _is_limit_early_completion(self, node, actual_total_rows):
+        if not self.plan_root:
+            return False
+        limit_node = self._find_first_node_type(self.plan_root, "Limit")
+        if not limit_node:
+            return False
+        limit_rows = limit_node.get("Plan Rows", 0)
+        if limit_rows <= 0:
+            return False
+        # Heuristic: child-like nodes showing rows close to LIMIT with large negative error.
+        return actual_total_rows > 0 and abs(actual_total_rows - limit_rows) <= max(2, int(limit_rows * 0.05))

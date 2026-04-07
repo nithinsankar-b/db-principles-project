@@ -5,7 +5,7 @@ Unit tests for QueryAnnotator.
 
 All database interactions are mocked so the test suite runs fully offline.
 Tests cover:
-  - annotate_query return structure (dict with 'step_by_step', 'query', keys)
+  - annotate_query return structure (dict with 'steps' and 'query')
   - Scan and join node annotation text
   - Node-detail map population
   - Bypass detection for filter constraints
@@ -66,23 +66,24 @@ def _seq_scan_plan(relation="customer", cost=511.0, rows=15000):
 class TestAnnotateQueryReturnType:
     def test_returns_dict_with_required_keys(self, pre):
         a, cur = _make_annotator(pre)
-        cur.fetchone.return_value = [_seq_scan_plan()]
+        cur.fetchone.side_effect = lambda: [_seq_scan_plan()]
         result, qep, node_map = a.annotate_query("SELECT * FROM customer")
 
-        assert isinstance(result, dict), "annotate_query must return a dict"
-        assert "annotated_query" in result
+        assert isinstance(result, dict), f"annotate_query must return a dict, got {type(result)}: {result}"
+        assert "steps" in result, f"Result missing 'steps' key. Full result: {result}"
         assert "query" in result
+        assert len(result["steps"]) > 0
 
     def test_qep_equals_plan(self, pre):
         a, cur = _make_annotator(pre)
         plan = _seq_scan_plan()
-        cur.fetchone.return_value = [plan]
+        cur.fetchone.side_effect = lambda: [plan]
         _, qep, _ = a.annotate_query("SELECT * FROM customer")
         assert qep == plan
 
     def test_node_map_is_dict(self, pre):
         a, cur = _make_annotator(pre)
-        cur.fetchone.return_value = [_seq_scan_plan()]
+        cur.fetchone.side_effect = lambda: [_seq_scan_plan()]
         _, _, node_map = a.annotate_query("SELECT * FROM customer")
         assert isinstance(node_map, dict)
 
@@ -93,30 +94,31 @@ class TestAnnotateQueryReturnType:
 
 class TestSeqScanAnnotation:
     def test_step_by_step_describes_seq_scan(self, pre):
-        """step_by_step describes a Seq Scan as a 'Full Table Scan' / sequential read."""
+        """step_by_step describes a Seq Scan as a 'full sequential scan'."""
         a, cur = _make_annotator(pre)
-        cur.fetchone.return_value = [_seq_scan_plan()]
+        cur.fetchone.side_effect = lambda: [_seq_scan_plan()]
         result, _, _ = a.annotate_query("SELECT * FROM customer")
-        text = result["annotated_query"]
-        # The annotation uses 'Full Table Scan' and 'sequential' rather than the
-        # raw node-type string 'Seq Scan'
-        assert ("Full Table Scan" in text) or ("sequential" in text.lower())
+        assert "steps" in result, f"Result missing 'steps' key: {result}"
+        steps = result["steps"]
+        assert len(steps) > 0
+        comb = steps[0]["logic"] + steps[0]["mechanism"] + steps[0]["math"]
+        assert ("full sequential scan" in comb.lower()) or ("sequential" in comb.lower())
 
     def test_step_by_step_mentions_relation(self, pre):
         a, cur = _make_annotator(pre)
-        cur.fetchone.return_value = [_seq_scan_plan(relation="orders")]
+        cur.fetchone.side_effect = lambda: [_seq_scan_plan(relation="orders")]
         result, _, _ = a.annotate_query("SELECT * FROM orders")
-        assert "orders" in result["annotated_query"]
+        assert any("orders" in s["title"] or "orders" in s["logic"] for s in result["steps"])
 
     def test_step_by_step_shows_formula(self, pre):
         a, cur = _make_annotator(pre)
-        cur.fetchone.return_value = [_seq_scan_plan()]
+        cur.fetchone.side_effect = lambda: [_seq_scan_plan()]
         result, _, _ = a.annotate_query("SELECT * FROM customer")
-        assert "seq_page_cost" in result["annotated_query"]
+        assert any("seq_page_cost" in s["math"] for s in result["steps"])
 
     def test_node_map_populated_for_scan(self, pre):
         a, cur = _make_annotator(pre)
-        cur.fetchone.return_value = [_seq_scan_plan()]
+        cur.fetchone.side_effect = lambda: [_seq_scan_plan()]
         _, _, node_map = a.annotate_query("SELECT * FROM customer")
         assert len(node_map) >= 1
 
@@ -163,15 +165,15 @@ def _hash_join_plan():
 class TestHashJoinAnnotation:
     def test_step_mentions_hash_join(self, pre):
         a, cur = _make_annotator(pre)
-        cur.fetchone.return_value = [_hash_join_plan()]
+        cur.fetchone.side_effect = lambda: [_hash_join_plan()]
         result, _, _ = a.annotate_query(
             "SELECT * FROM customer C, orders O WHERE C.c_custkey = O.o_custkey"
         )
-        assert "Hash Join" in result["annotated_query"]
+        assert any("Hash Join" in s["title"] for s in result["steps"])
 
     def test_node_map_has_multiple_entries(self, pre):
         a, cur = _make_annotator(pre)
-        cur.fetchone.return_value = [_hash_join_plan()]
+        cur.fetchone.side_effect = lambda: [_hash_join_plan()]
         _, _, node_map = a.annotate_query(
             "SELECT * FROM customer C, orders O WHERE C.c_custkey = O.o_custkey"
         )
@@ -186,7 +188,7 @@ class TestGetAlternativePlan:
     def test_returns_plan_on_success(self, pre):
         a, cur = _make_annotator(pre)
         alt = [{"Plan": {"Node Type": "Index Scan", "Total Cost": 50.0}}]
-        cur.fetchone.return_value = [alt]
+        cur.fetchone.side_effect = lambda: [alt]
         ok, result = a.get_alternative_plan("SELECT 1", ["enable_seqscan"])
         assert ok is True
 

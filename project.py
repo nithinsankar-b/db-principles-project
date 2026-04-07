@@ -42,28 +42,32 @@ def run_analysis(query: str, db_params: dict, callback) -> None:
 
     formatted = preprocessor.format_query(query)
 
-    # ── Step 1: Annotation & QEP ────────────────────────────────────────────
-    print("[Logic] Step 1: Generating annotations...")
+    # ── Step 1: Real result rows ─────────────────────────────────────────────
+    print("[Logic] Step 1: Fetching actual results...")
+    data_ok, data_res = preprocessor.get_actual_results(formatted)
+
+    # ── Step 2: Runtime statistics (EXPLAIN ANALYZE) ───────────────────────
+    print("[Logic] Step 2: Fetching execution statistics...")
+    stats_ok, stats_res = preprocessor.get_execution_stats(formatted)
+
+    # ── Step 3: Annotation & QEP ────────────────────────────────────────────
+    print("[Logic] Step 3: Generating annotations with metrics...")
     annotator = QueryAnnotator(
         preprocessor,
         join_filter=db_params.get("join_filter", "All"),
         scan_filter=db_params.get("scan_filter", "All"),
     )
-    annotation_text, qep, node_details_map = annotator.annotate_query(formatted)
+    # Pass stats_res to enable [METRICS] section (Actual vs Estimated rows)
+    annotation_text, qep, node_details_map = annotator.annotate_query(
+        formatted, 
+        stats_json=stats_res if stats_ok else None
+    )
 
     # Propagate constraint-bypass errors directly to the UI
     if isinstance(annotation_text, dict) and "error" in annotation_text:
         preprocessor.disconnect()
         callback(annotation_text["error"], None, None, None, None, None)
         return
-
-    # ── Step 2: Real result rows ─────────────────────────────────────────────
-    print("[Logic] Step 2: Fetching actual results...")
-    data_ok, data_res = preprocessor.get_actual_results(formatted)
-
-    # ── Step 3: Runtime statistics ───────────────────────────────────────────
-    print("[Logic] Step 3: Fetching execution statistics...")
-    stats_ok, stats_res = preprocessor.get_execution_stats(formatted)
 
     preprocessor.disconnect()
     print("[Logic] Full analysis complete. Updating UI.")
