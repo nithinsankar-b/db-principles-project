@@ -9,6 +9,7 @@ panel, graph visualisation, tabular plan view, and results pane.
 
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
+import threading
 
 BG        = "#f0f2f8"
 SURFACE   = "#ffffff"
@@ -53,9 +54,107 @@ class AppInterface(tk.Tk):
         self.show_math_var     = tk.BooleanVar(value=False)
         self.expanded_steps    = set()
         self.detail_math_expanded = {}
+        self.analysis_in_progress = False
+        self.cancel_analysis_flag = [False]  # Use list for thread-safe modification
 
         self._styles()
         self._layout()
+        
+        # Create loading overlay (initially hidden)
+        self._create_loading_overlay()
+
+    # ──────────────────────────────────────────────────────────────────────────
+    #  LOADING OVERLAY
+    # ──────────────────────────────────────────────────────────────────────────
+    def _create_loading_overlay(self):
+        """Create a full-screen modal overlay with loading indicator and cancel button."""
+        self.loading_overlay = tk.Frame(self, bg="#000000", relief="flat", bd=0)
+        self.loading_overlay.place(x=0, y=0, relwidth=1, relheight=1)
+        self.loading_overlay.lift()
+        
+        # Semi-transparent background effect (approximate)
+        self.loading_overlay.configure(bg="#333333")
+        
+        # Center container
+        center = tk.Frame(self.loading_overlay, bg=SURFACE, relief="solid", bd=2)
+        center.place(relx=0.5, rely=0.5, anchor="center", width=350, height=200)
+        
+        # Title
+        tk.Label(
+            center,
+            text="Analyzing Query...",
+            bg=SURFACE,
+            fg=TEXT,
+            font=("Segoe UI", 14, "bold"),
+            pady=16
+        ).pack()
+        
+        # Loading spinner (animated dots)
+        self.loading_status = tk.Label(
+            center,
+            text="Running analysis",
+            bg=SURFACE,
+            fg=SUBTEXT,
+            font=FONT,
+            pady=8
+        )
+        self.loading_status.pack()
+        
+        # Cancel button
+        cancel_btn = tk.Button(
+            center,
+            text="Cancel",
+            command=self._request_cancel,
+            bg=RED,
+            fg="#fff",
+            font=FONT_B,
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            padx=24,
+            pady=8,
+            activebackground="#991111",
+            activeforeground="#fff"
+        )
+        cancel_btn.pack(pady=16)
+        
+        # Initially hide
+        self.loading_overlay.place_forget()
+        self._animate_loading_counter = 0
+    
+    def _animate_loading_indicator(self):
+        """Animate the loading status text with rotating dots."""
+        if not self.analysis_in_progress or self.cancel_analysis_flag[0]:
+            return
+        
+        dots = ["●", "●●", "●●●", "●●●●"][self._animate_loading_counter % 4]
+        self.loading_status.configure(text=f"Running analysis {dots}")
+        self._animate_loading_counter += 1
+        # Schedule next animation frame
+        self.after(300, self._animate_loading_indicator)
+    
+    def _show_loading_overlay(self):
+        """Display the loading overlay and block all UI interaction."""
+        self.analysis_in_progress = True
+        self.cancel_analysis_flag[0] = False  # Reset flag
+        self._animate_loading_counter = 0
+        
+        # Show overlay
+        self.loading_overlay.place(x=0, y=0, relwidth=1, relheight=1)
+        self.loading_overlay.lift()
+        
+        # Start animation
+        self._animate_loading_indicator()
+    
+    def _hide_loading_overlay(self):
+        """Hide the loading overlay and re-enable UI."""
+        self.analysis_in_progress = False
+        self.loading_overlay.place_forget()
+    
+    def _request_cancel(self):
+        """Signal the analysis thread to cancel."""
+        self.cancel_analysis_flag[0] = True
+        self.loading_status.configure(text="Cancelling...")
 
     # ──────────────────────────────────────────────────────────────────────────
     #  STYLES
@@ -105,6 +204,8 @@ class AppInterface(tk.Tk):
               foreground=[("readonly", TEXT)])
 
         s.configure("TScale", background=SURFACE, troughcolor=BORDER)
+        s.configure("Zoom.TScale", background=SURFACE, troughcolor="#4ade80")  # green trough for zoom
+        s.layout("Zoom.TScale", s.layout("Horizontal.TScale"))
         s.configure("TPanedwindow", background=BORDER)
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -396,9 +497,9 @@ class AppInterface(tk.Tk):
         zbar = tk.Frame(cvs_shell, bg=SURFACE)
         zbar.pack(fill="x", padx=PAD, pady=(PAD, 4))
         tk.Label(zbar, text="Zoom", bg=SURFACE, fg=SUBTEXT, font=FONT_SM).pack(side="left")
-        self.zoom_slider = ttk.Scale(zbar, from_=0.3, to=1.5,
-                                     orient="horizontal", command=self.on_zoom)
-        self.zoom_slider.set(1.0)
+        self.zoom_slider = ttk.Scale(zbar, from_=0.2, to=0.5,
+                                     orient="horizontal", command=self.on_zoom, style="Zoom.TScale")
+        self.zoom_slider.set(0.5)
         self.zoom_slider.pack(side="left", fill="x", expand=True, padx=GAP)
 
         cvs_wrap = tk.Frame(cvs_shell, bg=SURFACE2)
@@ -492,10 +593,22 @@ class AppInterface(tk.Tk):
         q = self.query_text.get("1.0","end").strip()
         if not q: return
         self._clear_all()
-        self.run_annotation_cb(
-            q,
-            {"join_filter": self.join_var.get(), "scan_filter": self.scan_var.get()},
-            self.update_result)
+        
+        # Show loading overlay
+        self._show_loading_overlay()
+        
+        # Run analysis in background thread
+        analysis_thread = threading.Thread(
+            target=self.run_annotation_cb,
+            args=(
+                q,
+                {"join_filter": self.join_var.get(), "scan_filter": self.scan_var.get()},
+                self.update_result,
+                self.cancel_analysis_flag  # Pass flag for cancellation
+            ),
+            daemon=True
+        )
+        analysis_thread.start()
 
     def update_result(self, error, res, qep_json, node_details, data, stats):
         if error:
@@ -558,6 +671,9 @@ class AppInterface(tk.Tk):
                 self.report_text.config(state="disabled")
             else:
                 messagebox.showerror("Error", error)
+            
+            # Hide loading overlay on error
+            self._hide_loading_overlay()
             return
         
         self._last_res = res  # CACHE FOR TOGGLE
@@ -568,12 +684,33 @@ class AppInterface(tk.Tk):
         if qep_json:
             plan = qep_json[0]["Plan"]
             self._fill_tree("", plan)
-            self._fill_graph(plan, 1100, 60, 600)
+            self._fill_graph(plan, 1100, 60, 280)
             self.canvas.config(scrollregion=self.canvas.bbox("all"))
+            self.zoom_scale = 1.0
+            self.zoom_slider.set(0.5)
+            self.on_zoom(self.zoom_slider.get())
+            # Center horizontally, top vertically
+            bbox = self.canvas.bbox("all")
+            if bbox:
+                x1, y1, x2, y2 = bbox
+                total_w = x2 - x1
+                total_h = y2 - y1
+                canvas_w = self.canvas.winfo_width()
+                canvas_h = self.canvas.winfo_height()
+                x_frac = max(0, (total_w / 2 - canvas_w / 2) / total_w) if total_w > canvas_w else 0
+                y_frac = 0
+                self.canvas.xview_moveto(x_frac)
+                self.canvas.yview_moveto(y_frac)
+            else:
+                self.canvas.xview_moveto(0)
+                self.canvas.yview_moveto(0)
         if data:
             self._fill_data(data)
         if stats:
             self._fill_perf(stats, qep_json)
+        
+        # Hide loading overlay and re-enable UI
+        self._hide_loading_overlay()
         self._sync_det("Select any plan node to display its cost derivation here.")
 
     # ── Report: only step-by-step, no SQL repeat, no audit ──────────────
@@ -734,6 +871,85 @@ class AppInterface(tk.Tk):
         self.tree_item_to_node[item] = node.get("_ui_node_id")
         for c in node.get("Plans",[]): self._fill_tree(item, c)
 
+    # ── Graph helpers ─────────────────────────────────────────────────────
+    def _subtree_profile(self, node):
+        """
+        Returns (left_profile, right_profile), where each profile is a list of
+        horizontal offsets from this node's center for each depth level.
+
+        Depth 0 is this node itself.
+        """
+        plans = node.get("Plans", [])
+
+        # leaf
+        if not plans:
+            return [0], [0]
+
+        # one child -> vertically below, same x, but depth continues
+        if len(plans) == 1:
+            c_left, c_right = self._subtree_profile(plans[0])
+            return [0] + c_left, [0] + c_right
+
+        # two children
+        left_node, right_node = plans[0], plans[1]
+        ll, lr = self._subtree_profile(left_node)
+        rl, rr = self._subtree_profile(right_node)
+
+        sep = self._required_separation(left_node, right_node)
+        left_x = -sep / 2
+        right_x = sep / 2
+
+        out_left = [0]
+        out_right = [0]
+
+        max_depth = max(len(ll), len(rl))
+        for d in range(max_depth):
+            xs_left = []
+            xs_right = []
+
+            if d < len(ll):
+                xs_left.append(left_x + ll[d])
+                xs_right.append(left_x + lr[d])
+
+            if d < len(rl):
+                xs_left.append(right_x + rl[d])
+                xs_right.append(right_x + rr[d])
+
+            out_left.append(min(xs_left))
+            out_right.append(max(xs_right))
+
+        return out_left, out_right
+    
+    def _required_separation(self, left_node, right_node):
+        """
+        Minimum center-to-center separation between two sibling subtrees.
+
+        Compare the right contour of the left subtree against the left contour
+        of the right subtree at every depth where both exist.
+        """
+        default_spacing = 240
+        node_half_width = 100
+        visual_gap = 30
+
+        ll, lr = self._subtree_profile(left_node)
+        rl, rr = self._subtree_profile(right_node)
+
+        overlap_depth = min(len(lr), len(rl))
+        needed = default_spacing
+
+        for d in range(overlap_depth):
+            # Need:
+            # (right subtree center + rl[d] - node_half_width)
+            #   - (left subtree center + lr[d] + node_half_width)
+            # >= visual_gap
+            #
+            # So center separation must be at least:
+            # lr[d] - rl[d] + 2*node_half_width + visual_gap
+            sep_here = lr[d] - rl[d] + (2 * node_half_width) + visual_gap
+            needed = max(needed, sep_here)
+
+        return needed
+
     # ── Graph ─────────────────────────────────────────────────────────────
     def _fill_graph(self, node, x, y, dx):
         nid   = node.get("_ui_node_id","")
@@ -765,15 +981,37 @@ class AppInterface(tk.Tk):
         self.canvas.tag_bind(nid, "<Leave>",    lambda e: self.tooltip_lbl.place_forget())
         self.canvas.tag_bind(nid, "<Button-1>", lambda e, n=nid: self._select_node(n))
 
-        plans = node.get("Plans",[])
-        for i, ch in enumerate(plans):
-            cx = x - (len(plans)-1)*dx/2 + i*dx
-            cy = y + 125
-            self.canvas.create_line(
-                x, y+H, cx, cy-H,
-                arrow="last", fill="#aab0cc", width=1.5, smooth=True)
-            # floor at 230 so two 200-px-wide nodes can never overlap
-            self._fill_graph(ch, cx, cy, max(dx / 1.9, 230))
+        plans = node.get("Plans", [])
+        if plans:
+            cy = y + 150
+
+            if len(plans) == 1:
+                ch = plans[0]
+                cx = x
+                self.canvas.create_line(
+                    x, y + H, cx, cy - H,
+                    arrow="last", fill="#aab0cc", width=1.5, smooth=True
+                )
+                self._fill_graph(ch, cx, cy, dx)
+
+            elif len(plans) == 2:
+                left_node, right_node = plans[0], plans[1]
+                sep = self._required_separation(left_node, right_node)
+
+                left_x = x - sep / 2
+                right_x = x + sep / 2
+
+                self.canvas.create_line(
+                    x, y + H, left_x, cy - H,
+                    arrow="last", fill="#aab0cc", width=1.5, smooth=True
+                )
+                self.canvas.create_line(
+                    x, y + H, right_x, cy - H,
+                    arrow="last", fill="#aab0cc", width=1.5, smooth=True
+                )
+
+                self._fill_graph(left_node, left_x, cy, dx)
+                self._fill_graph(right_node, right_x, cy, dx)
 
     def _show_tip(self, event, node):
         self.tooltip_lbl.config(
@@ -900,5 +1138,9 @@ class AppInterface(tk.Tk):
         self.canvas.delete("all")
         self.node_details_map  = {}
         self.tree_item_to_node = {}
+        self.zoom_slider.set(0.5)
+        self.zoom_scale = 1.0
+        self.canvas.xview_moveto(0)
+        self.canvas.yview_moveto(0)
         for lbl in self._perf_labels.values(): lbl.config(text="—")
         self._sync_det("Ready — run a query to begin analysis.")
