@@ -1,80 +1,231 @@
 # PostgreSQL Query Comprehension Engine
 
-A full-stack plan-analysis tool that explains PostgreSQL execution plans at
-three levels simultaneously:
+A desktop tool for **query plan-based SQL comprehension in PostgreSQL**.
 
-1. **Semantic**: what each node does and why it exists,
-2. **Cost-Model**: mathematical derivation with PostgreSQL cost constants,
-3. **Advisory**: actionable recommendations (statistics, indexing, memory, N+1 patterns).
+Given a SQL query, the system retrieves its PostgreSQL query execution plan (QEP), collects runtime telemetry, compares representative alternative query plans (AQPs), and produces a structured explanation of:
 
-The app is designed for advanced database coursework and DBA-style performance
-investigation of complex plans (including parallel plans, WindowAgg, incremental
-sort, join strategy comparisons, and runtime estimate drift analysis).
+- what each operator is doing,
+- how PostgreSQL executes it,
+- why the planner selected it over alternatives,
+- and what performance fixes may be worth considering.
 
----
-
-## 1) Explanation Model (Read This First)
-
-This tool always explains a plan in the following order:
-
-1. **Semantic layer** (`what` + `why node exists`):
-   - human description of operation intent and role in execution pipeline.
-2. **Cost-model layer** (`how planner priced it`):
-   - mathematical derivation using PostgreSQL cost constants and node metadata.
-3. **Advisory layer** (`what to do next`):
-   - operational recommendations based on estimate drift, memory, access-path quality,
-     and anti-pattern detection.
-
-This separation is deliberate: interpretation should come before optimization.
-The report first builds understanding, then gives remediation.
+The app is designed for advanced database coursework and DBA-style performance investigation of complex plans (including parallel plans, WindowAgg, incremental sort, join strategy comparisons, and runtime estimate drift analysis). It is **PostgreSQL-specific** and tested with benchmark datasets such as **TPC-H**, while reducing schema-specific assumptions by fetching metadata dynamically from PostgreSQL system catalogs.
 
 ---
 
-## 2) End-to-End Capabilities
+## 1) Project Scope
 
-### Core execution and visualization
-- Parse and annotate PostgreSQL JSON plans from `EXPLAIN (FORMAT JSON)` and
-  runtime telemetry from `EXPLAIN (ANALYZE, FORMAT JSON)`.
-- Render plans in:
-  - **Annotated Query** (narrative report),
-  - **Tabular View** (tree with costs/rows),
-  - **Graphical View** (node graph + node details).
-- Show actual query output (safety-capped row retrieval).
-- Show performance metadata (planning time, execution time, total cost).
+This system is built to support the project requirement of annotating an input SQL query using its QEP and representative AQPs, rather than generating a generic natural-language summary of the plan.
 
-### Mathematical explanation engine
-- Derives formulas per node type (scan, join, sort, aggregate, gather, hash, etc.).
-- Uses runtime PostgreSQL settings (`pg_settings`) as constants:
-  `cpu_tuple_cost`, `cpu_index_tuple_cost`, `cpu_operator_cost`,
-  `seq_page_cost`, `random_page_cost`, `parallel_setup_cost`,
-  `parallel_tuple_cost`, `work_mem`.
-- Distinguishes formula output vs planner output and explains divergence.
+### What the tool does
+- Accepts a SQL query from the GUI
+- Retrieves the selected QEP using `EXPLAIN (FORMAT JSON)`
+- Retrieves runtime statistics using `EXPLAIN (ANALYZE, FORMAT JSON)`
+- Generates per-node explanations for:
+  - **Logic**
+  - **Mechanism**
+  - **Planner Rationale**
+  - **Metrics**
+  - **Mathematical Derivation**
+- Forces representative alternative scan and join strategies using PostgreSQL planner flags
+- Produces recommendations based on estimate drift, indexing opportunities, memory pressure, and operator-specific runtime indicators
+- Visualizes the results in three views:
+  - **Annotated Query**
+  - **Tabular View**
+  - **Graphical View**
 
-### Alternative plan analysis
-- For each scan/join step (when filters are not forcing a single method),
-  computes and explains alternatives using planner flags:
-  - Scans: `enable_seqscan`, `enable_indexscan`, `enable_indexonlyscan`, `enable_bitmapscan`
-  - Joins: `enable_hashjoin`, `enable_nestloop`, `enable_mergejoin`
-- Uses relation-aware node matching to compare the **same logical join area**
-  across alternatives.
-
-### Advanced diagnostics and recommendation engine
-- Cardinality-drift detection with culprit-node flagging (`🚩`).
-- Early completion detection (LIMIT propagation) and zero-row downstream notes.
-- Hash spill telemetry (batches, buckets, peak memory when available).
-- Index-only health (`Heap Fetches`) with visibility-map/VACUUM guidance.
-- SubPlan N+1 risk detection.
-- External sort spill detection.
-- Missing-index opportunity heuristics.
-
-### Planner-constraint aware behavior
-- Supports user-enforced scan/join filters.
-- Detects bypass and rejects plans that violate selected constraints.
-- Rationale explicitly states when node type is user-selected by planner filter.
+### Current implementation boundaries
+- PostgreSQL only
+- GUI-based desktop application using Tkinter
+- Default configuration assumes a local PostgreSQL instance and a database such as `TPC-H` 
 
 ---
 
-## 3) Detailed Execution Flow Specification (Main Output Contract)
+## 2) Repository Structure
+
+The project follows the required four-file structure:
+
+```text
+project.py
+annotation.py
+preprocessing.py
+interface.py
+```
+
+### `project.py`
+Main entry point and orchestration layer.
+
+Responsibilities:
+- starts the Tkinter application,
+- connects the GUI callback to the analysis pipeline,
+- normalizes the query,
+- retrieves real query results,
+- collects `EXPLAIN ANALYZE` statistics,
+- invokes the annotator,
+- returns the final payload to the GUI.
+
+This is the file that should be run to start the software.
+
+### `preprocessing.py`
+Database access and metadata layer.
+
+Responsibilities:
+- PostgreSQL connection management
+- query normalization
+- real query execution
+- execution-statistics retrieval
+- planner and catalog metadata lookup from:
+  - `pg_settings`
+  - `pg_class`
+  - `pg_stats`
+  - `pg_indexes`
+
+### `annotation.py`
+Core plan-analysis engine.
+
+Responsibilities:
+- parse PostgreSQL JSON plan trees,
+- attach node ids,
+- map runtime statistics back to plan nodes,
+- generate semantic and mathematical explanations,
+- force representative alternative plans,
+- compare chosen operators against alternatives,
+- build summary and recommendation output.
+
+### `interface.py`
+Tkinter presentation layer.
+
+Responsibilities:
+- render the SQL input panel,
+- expose planner-constraint dropdowns,
+- show query results and performance statistics,
+- render the annotated report,
+- render the tabular and graphical QEP views,
+- handle user interactions such as selection and math expansion.
+
+---
+
+## 3) Prerequisites
+
+Before running the project, make sure the following are installed:
+
+- **Python 3.10+**
+- **PostgreSQL**
+- **Tkinter** support for Python
+- **psycopg2** or **psycopg2-binary**
+
+```bash
+pip install -r requirements.txt
+```
+If Tkinter is missing from your Python installation, reinstall Python with Tcl/Tk support enabled.
+
+Recommended environment:
+- Windows, since the course requirement is based on the Windows platform
+- PostgreSQL running locally on `localhost:5432`
+
+## 4) Database Setup
+
+The project requirement allows PostgreSQL with either:
+
+- **TPC-H**, or
+- **IMDB**
+
+The current default configuration in `preprocessing.py` is:
+
+```python
+DB_NAME = "TPC-H"
+DB_USER = "postgres"
+DB_PASS = "postgres"
+DB_HOST = "localhost"
+DB_PORT = "5432"
+```
+
+So if you are using TPC-H locally, the quickest path is to create a PostgreSQL database named `TPC-H` and load the benchmark tables into it.
+
+### If you are using TPC-H
+Make sure the following tables exist and are populated:
+
+- `region`
+- `nation`
+- `customer`
+- `supplier`
+- `part`
+- `partsupp`
+- `orders`
+- `lineitem`
+
+If you generated TPC-H data from `.tbl` files, remember that PostgreSQL expects the trailing `|` at the end of each row to be removed before import.
+
+A safe foreign-key-friendly import order is:
+
+```text
+region
+nation
+part
+supplier
+partsupp
+customer
+orders
+lineitem
+```
+
+### If you are using another PostgreSQL schema
+The tool is designed to reduce schema-specific assumptions by reading relation, column, planner, and index metadata dynamically from PostgreSQL catalogs. However, it is still PostgreSQL-specific and assumes PostgreSQL JSON plans and PostgreSQL planner flags.
+
+---
+
+## 5) Running the Application
+
+### Important note
+At the moment, the GUI allows the user to choose only:
+
+- **Join Strategy**
+- **Scan Method**
+
+It does **not** currently expose database host, port, database name, username, or password fields. Those are taken from `preprocessing.py`.
+
+Open `preprocessing.py` and update the following values if needed:
+
+```python
+DB_NAME = "TPC-H"
+DB_USER = "postgres"
+DB_PASS = "postgres"
+DB_HOST = "localhost"
+DB_PORT = "5432"
+```
+So if your local PostgreSQL connection differs from the defaults, update `preprocessing.py` before launching the program.
+
+Before starting the application, make sure to run with: 
+```bash
+pytest tests/ -v
+```
+
+this will test mock DB interactions and validate:
+- return contracts,
+- node annotation presence,
+- alternative-plan plumbing,
+- bypass logic behavior.
+
+Start the application with:
+
+```bash
+python project.py
+```
+
+If everything is configured correctly, a Tkinter window will open with:
+
+- an SQL query input panel,
+- planner constraint dropdowns,
+- a query results panel,
+- a performance panel,
+- three result tabs:
+  - **Annotated Query**
+  - **Tabular View**
+  - **Graphical View**
+
+---
+
+## 6) Detailed Execution Flow Specification (Main Output Contract)
 
 This section defines every visible part of the final report output.
 
@@ -86,7 +237,7 @@ The report is rendered in this order:
 4. `--- STEP N: <Node Type> [on '<Relation>'] ---` repeated for all nodes
 5. `[ RECOMMENDED FIXES ]`
 
-### 3.1 Summary block
+### 6.1 Summary block
 
 The summary block is a compact, copyable SQL-style snippet containing:
 
@@ -102,7 +253,7 @@ Summary wording rules:
 - If alternative appears cheaper, explicitly state that and point to detailed flow.
 - If user forced a method via planner filter, summary states it was selected via filter.
 
-### 3.2 Step header
+### 6.2 Step header
 
 Each node produces one step entry:
 
@@ -111,7 +262,7 @@ Each node produces one step entry:
 Ordering is post-order traversal (children before parent), matching execution
 dependency direction for readability.
 
-### 3.3 `[ LOGIC ]`
+### 6.3 `[ LOGIC ]`
 
 Purpose-level explanation of what the operator does.
 
@@ -124,7 +275,7 @@ Examples:
   - Finalize Aggregate (Global)
   - Sorted/group-streaming behavior
 
-### 3.4 `[ MECHANISM ]`
+### 6.4 `[ MECHANISM ]`
 
 Physical-execution details:
 - predicate pushdown on scans
@@ -133,7 +284,7 @@ Physical-execution details:
 - work_mem sensitivity for hash-based operators
 - gather-merge worker+leader stream merge behavior
 
-### 3.5 `[ PLANNER RATIONALE ]`
+### 6.5 `[ PLANNER RATIONALE ]`
 
 Why this operator was selected over alternatives:
 - uses forced AQP comparisons (scan/join alternatives)
@@ -144,7 +295,7 @@ Why this operator was selected over alternatives:
   - “alternative cheaper but plan-level effects possible” otherwise
 - if user filters are active, rationale explicitly says selection was user-constrained.
 
-### 3.6 `[ METRICS ]`
+### 6.6 `[ METRICS ]`
 
 Runtime-vs-estimate diagnostics:
 - `PostgreSQL cost`
@@ -158,7 +309,7 @@ Runtime-vs-estimate diagnostics:
   - Index-Only `Heap Fetches` + VACUUM guidance
   - culprit node flag (`🚩`) when first major estimate break is detected
 
-### 3.7 Cost explanation block
+### 6.7 Cost explanation block
 
 Displayed as math bullets:
 - formula
@@ -173,7 +324,7 @@ Rendering behavior:
 - chosen method appears first, alternatives after it.
 - formatting uses consistent bullet style and cleaned expression text.
 
-### 3.8 Recommended fixes block
+### 6.8 Recommended fixes block
 
 Always present:
 - if triggered heuristics exist: issue/fix pairs (`🚩`, `🛠`, `🔍`)
@@ -185,7 +336,7 @@ Pairing behavior:
 
 ---
 
-## 4) Module-by-Module Technical Architecture
+## 7) Module-by-Module Technical Architecture
 
 ## `project.py`
 Entry-point orchestration layer.
@@ -261,7 +412,7 @@ Tkinter presentation layer.
 
 ---
 
-## 5) Core Algorithm: Derivation and Population Pipeline (Deep Detail)
+## 8) Core Algorithm: Derivation and Population Pipeline (Deep Detail)
 
 This section describes exactly how output is produced, from raw SQL to final
 annotated sections.
@@ -331,7 +482,7 @@ For each node (post-order):
 
 ---
 
-## 6) Algorithms and Logic (A–Z)
+## 9) Algorithms and Logic (A–Z)
 
 ### A) Node traversal and execution-order sequencing
 Post-order traversal is used for step numbering so children are explained before
@@ -378,7 +529,7 @@ Issue-fix pairing is preserved in output order.
 
 ---
 
-## 7) Mathematical Models and Formulas
+## 10) Mathematical Models and Formulas
 
 Below are the principal formulas implemented (with PostgreSQL constants read
 at runtime where applicable).
@@ -445,7 +596,7 @@ Gather Merge explains worker + leader merged streams.
 
 ---
 
-## 8) Recommendation Rules (Implemented Heuristics)
+## 11) Recommendation Rules (Implemented Heuristics)
 
 The recommendation engine encodes DBA-style constraints:
 
@@ -479,7 +630,7 @@ The recommendation engine encodes DBA-style constraints:
 
 ---
 
-## 9) How to Verify Costs (After Understanding Semantics)
+## 12) How to Verify Costs (After Understanding Semantics)
 
 Once you understand the node semantics/mechanism, validate costs with this
 workflow:
@@ -502,7 +653,7 @@ looks locally “worse” may still be selected due to upstream/downstream effec
 
 ---
 
-## 10) Error Handling and Constraint Semantics
+## 13) Error Handling and Constraint Semantics
 
 ### Query errors
 - Syntax/undefined relations/columns/type/operator errors are surfaced as SQL query errors.
@@ -514,7 +665,7 @@ looks locally “worse” may still be selected due to upstream/downstream effec
 
 ---
 
-## 11) Limitations
+## 14) Limitations
 
 Even with extensive modeling, this system has known limits:
 
@@ -533,47 +684,10 @@ Even with extensive modeling, this system has known limits:
 - **Constraint forcing side-effects**: planner-filter forcing is intentionally
   synthetic and may produce plans not representative of default optimizer behavior.
 
----
-
-## 12) Testing
-
-Run:
-```bash
-pytest tests/ -v
-```
-
-Tests mock DB interactions and validate:
-- return contracts,
-- node annotation presence,
-- alternative-plan plumbing,
-- bypass logic behavior.
 
 ---
 
-## 13) Runtime and Usage
-
-Install:
-```bash
-pip install -r requirements.txt
-```
-
-Run:
-```bash
-python project.py
-```
-
-Configure DB defaults in `preprocessing.py`:
-```python
-DB_NAME = "TPC-H"
-DB_USER = "postgres"
-DB_PASS = "postgres"
-DB_HOST = "localhost"
-DB_PORT = "5432"
-```
-
----
-
-## 14) Practical Notes for DBAs
+## 15) Practical Notes for DBAs
 
 - Formula cost and PostgreSQL cost are intentionally both shown; they are not
   expected to be identical.
