@@ -1824,6 +1824,9 @@ class QueryAnnotator:
             node["_step_num"] = snum
             ntype = node.get('Node Type', 'Op')
             rel = node.get('Relation Name', '')
+            if not rel and ('Join' in ntype or ntype == 'Nested Loop'):
+                rel = self._clean_display_text(self._get_join_meta(node))
+                if rel == "N/A": rel = ""
 
             log_s, mec_s, rat_s, met_s, mat_s = self.get_step_description(node, snum, query)
             
@@ -1847,7 +1850,7 @@ class QueryAnnotator:
             })
 
         collect(qep[0]['Plan'])
-        summary_lines = self._build_plan_summary(qep[0]['Plan'], query)
+        summary_lines = self._build_plan_summary(qep[0]['Plan'], query, ordered_steps)
         recommendations = self._build_recommendations(qep[0]['Plan'])
         
         return {
@@ -1976,7 +1979,7 @@ class QueryAnnotator:
         for ch in node.get("Plans", []):
             self._collect_nodes(ch, acc)
 
-    def _build_plan_summary(self, root, query):
+    def _build_plan_summary(self, root, query, ordered_steps=None):
         nodes = []
         self._collect_nodes(root, nodes)
         rel_nodes = [n for n in nodes if n.get("Relation Name")]
@@ -2014,20 +2017,25 @@ class QueryAnnotator:
                     if c is not None and (best_alt is None or c < best_alt[1]):
                         best_alt = (alt_t, c)
             if forced_scan:
-                scan_lines.append(f"{chosen_type} on {rel} (selected via planner filter: '{self.scan_filter}').")
+                scan_lines.append(
+                    f"{chosen_type} on {rel} (forced via planner filter: '{self.scan_filter}')")
             elif best_alt and chosen_cost > 0:
                 ratio = best_alt[1] / chosen_cost
                 if ratio > 1.05:
-                    scan_lines.append(f"{chosen_type} on {rel} (~{ratio:.2f}x cheaper than {best_alt[0]} on this relation).")
+                    scan_lines.append(
+                        f"{chosen_type} on {rel} — ∼{ratio:.2f}x cheaper than {best_alt[0]}")
                 elif ratio >= 0.95:
-                    scan_lines.append(f"{chosen_type} on {rel} (alternatives are cost-close in this plan context; view detailed flow for full planner rationale).")
+                    scan_lines.append(
+                        f"{chosen_type} on {rel} — cost tied with {best_alt[0]}")
                 else:
-                    scan_lines.append(f"{chosen_type} on {rel} (alternative {best_alt[0]} appears cheaper for this node; view detailed flow for full planner rationale on plan-level trade-offs).")
+                    scan_lines.append(
+                        f"{chosen_type} on {rel} — chosen over {best_alt[0]} for whole-plan efficiency")
             else:
                 if chosen_type == "Seq Scan":
-                    scan_lines.append(f"{chosen_type} on {rel} (no clearly usable index path for this predicate, so a full table pass is used).")
+                    scan_lines.append(
+                        f"{chosen_type} on {rel} — full table scan, no usable index")
                 else:
-                    scan_lines.append(f"{chosen_type} on {rel}.")
+                    scan_lines.append(f"{chosen_type} on {rel}")
 
         join_nodes = [n for n in nodes if ("Join" in n.get("Node Type", "")) or n.get("Node Type") == "Nested Loop"]
         join_lines = []
@@ -2050,17 +2058,28 @@ class QueryAnnotator:
                     if c is not None and (best_alt is None or c < best_alt[1]):
                         best_alt = (alt_j, c)
             if forced_join:
-                join_lines.append(f"{jtype} on {jkey} (selected via planner filter: '{self.join_filter}').")
+                join_lines.append(
+                    f"{jtype} on {jkey} (forced via planner filter: '{self.join_filter}')")
             elif best_alt and jcost > 0:
                 ratio = best_alt[1] / jcost
                 if ratio > 1.05:
-                    join_lines.append(f"{jtype} on {jkey} (~{ratio:.2f}x cheaper than best alternative {best_alt[0]}).")
+                    join_lines.append(
+                        f"{jtype} on {jkey} — ∼{ratio:.2f}x cheaper than {best_alt[0]}")
                 elif ratio >= 0.95:
-                    join_lines.append(f"{jtype} on {jkey} (alternatives are cost-close in this plan context; view detailed flow for full planner rationale).")
+                    join_lines.append(
+                        f"{jtype} on {jkey} — cost tied with {best_alt[0]}")
                 else:
-                    join_lines.append(f"{jtype} on {jkey} (alternative {best_alt[0]} appears cheaper for this node; view detailed flow for full planner rationale on global plan interactions).")
+                    join_lines.append(
+                        f"{jtype} on {jkey} — chosen over {best_alt[0]} for whole-plan efficiency")
             else:
-                join_lines.append(f"{jtype} on {jkey}.")
+                if jtype == "Nested Loop":
+                    join_lines.append(f"{jtype} on {jkey} — default nested loop, likely small outer table")
+                elif jtype == "Hash Join":
+                    join_lines.append(f"{jtype} on {jkey} — default hash join, typically for large tables")
+                elif jtype == "Merge Join":
+                    join_lines.append(f"{jtype} on {jkey} — default merge join, matching keys sorted")
+                else:
+                    join_lines.append(f"{jtype} on {jkey}")
 
         filters = []
         for n in nodes:
@@ -2069,18 +2088,18 @@ class QueryAnnotator:
                     filters.append(self._clean_display_text(str(n.get(k))))
         filter_desc = "None" if not filters else "; ".join(sorted(set(filters))[:2])
 
-        def flow_label(n):
-            ntype = n.get("Node Type", "")
-            rel = n.get("Relation Name")
-            if "Scan" in ntype and rel:
-                return f"{ntype} ({rel})"
-            if ("Join" in ntype) or ntype == "Nested Loop":
-                rels_local = sorted(self._get_all_relations(n))
-                if rels_local:
-                    return f"{ntype} ({', '.join(rels_local)})"
-            return ntype
-        flow_nodes = [n for n in reversed(nodes) if n.get("Node Type")]
-        flow = " → ".join([flow_label(n) for n in flow_nodes][:8])
+        flow_titles = []
+        if ordered_steps:
+            for step in ordered_steps:
+                m = re.search(r'STEP \d+:\s+(.*)\s+---', step["title"])
+                if m:
+                    t = m.group(1).strip()
+                    if t not in ("Hash", "Materialize", "Result", "Sort", "Aggregate", "Limit", "Gather", "Gather Merge"):
+                        flow_titles.append(t)
+            flow = " → ".join(flow_titles)
+        else:
+            flow = ""
+
         if rels:
             from_clause = ", ".join(rels)
             join_clause = join_lines[0].split(" on ", 1)[1].split(" (", 1)[0] if join_lines else "1=1"
@@ -2093,14 +2112,15 @@ class QueryAnnotator:
             query_sketch = f"SELECT * FROM {from_clause} WHERE {where_sql};"
         else:
             query_sketch = "SELECT ...;"
-        return [
-            f"Tables: {', '.join(table_desc) if table_desc else 'N/A'}",
-            f"Access: {' '.join(scan_lines) if scan_lines else 'N/A'}",
-            f"Join: {' '.join(join_lines) if join_lines else 'N/A'}",
-            f"Filters: {filter_desc}",
-            f"Query Sketch: {query_sketch}",
-            f"Execution Flow: {flow}",
-        ]
+        result = [f"Tables: {', '.join(table_desc) if table_desc else 'N/A'}"]
+        for s in (scan_lines if scan_lines else ["N/A"]):
+            result.append(f"Access: {s}")
+        for j in (join_lines if join_lines else ["N/A"]):
+            result.append(f"Join: {j}")
+        result.append(f"Filters: {filter_desc}")
+        result.append(f"Query Sketch: {query_sketch}")
+        result.append(f"Execution Flow: {flow}")
+        return result
 
     def _find_first_node_type(self, node, target):
         if not node:
