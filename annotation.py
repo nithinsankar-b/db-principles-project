@@ -2001,7 +2001,7 @@ class QueryAnnotator:
             forced_scan = (self.scan_filter != "All" and self.scan_filter in chosen_type)
             chosen_cost = sn.get("Total Cost", 0.0)
             alt_types = ["Seq Scan", "Index Scan", "Index Only Scan", "Bitmap Heap Scan"]
-            best_alt = None
+            valid_alts = []
             for alt_t in alt_types:
                 if alt_t == chosen_type:
                     continue
@@ -2014,22 +2014,29 @@ class QueryAnnotator:
                 alt_node = self._find_scan_on_relation(alt_plan[0]["Plan"], rel, [alt_t])
                 if alt_node:
                     c = alt_node.get("Total Cost", None)
-                    if c is not None and (best_alt is None or c < best_alt[1]):
-                        best_alt = (alt_t, c)
+                    if c is not None and c > 0:
+                        valid_alts.append((alt_t, c))
+            
             if forced_scan:
                 scan_lines.append(
                     f"{chosen_type} on {rel} (forced via planner filter: '{self.scan_filter}')")
-            elif best_alt and chosen_cost > 0:
-                ratio = best_alt[1] / chosen_cost
-                if ratio > 1.05:
-                    scan_lines.append(
-                        f"{chosen_type} on {rel} — ∼{ratio:.2f}x cheaper than {best_alt[0]}")
-                elif ratio >= 0.95:
-                    scan_lines.append(
-                        f"{chosen_type} on {rel} — cost tied with {best_alt[0]}")
-                else:
-                    scan_lines.append(
-                        f"{chosen_type} on {rel} — chosen over {best_alt[0]} for whole-plan efficiency")
+            elif valid_alts and chosen_cost > 0:
+                valid_alts.sort(key=lambda x: x[1])
+                strs = []
+                for alt_name, alt_cost in valid_alts:
+                    ratio = alt_cost / chosen_cost
+                    if ratio > 1.05:
+                        strs.append(f"∼{ratio:.1f}x cheaper than {alt_name}")
+                    elif ratio >= 0.95:
+                        strs.append(f"tied with {alt_name}")
+                    else:
+                        strs.append(f"chosen over {alt_name} for whole-plan efficiency")
+                
+                if len(strs) == 1: joined_strs = strs[0]
+                elif len(strs) == 2: joined_strs = f"{strs[0]} and {strs[1]}"
+                else: joined_strs = ", ".join(strs[:-1]) + f", and {strs[-1]}"
+                
+                scan_lines.append(f"{chosen_type} on {rel} — {joined_strs}")
             else:
                 if chosen_type == "Seq Scan":
                     scan_lines.append(
@@ -2044,7 +2051,7 @@ class QueryAnnotator:
             forced_join = (self.join_filter != "All" and self.join_filter in jtype)
             jkey = self._clean_display_text(self._get_join_meta(jn))
             jcost = jn.get("Total Cost", 0.0)
-            best_alt = None
+            valid_alts = []
             for alt_j in ["Hash Join", "Nested Loop", "Merge Join"]:
                 if alt_j == jtype:
                     continue
@@ -2055,22 +2062,29 @@ class QueryAnnotator:
                 matched = self._find_corresponding_join_node(alt_plan[0]["Plan"], jn, alt_j)
                 if matched:
                     c = matched.get("Total Cost", None)
-                    if c is not None and (best_alt is None or c < best_alt[1]):
-                        best_alt = (alt_j, c)
+                    if c is not None and c > 0:
+                        valid_alts.append((alt_j, c))
+            
             if forced_join:
                 join_lines.append(
                     f"{jtype} on {jkey} (forced via planner filter: '{self.join_filter}')")
-            elif best_alt and jcost > 0:
-                ratio = best_alt[1] / jcost
-                if ratio > 1.05:
-                    join_lines.append(
-                        f"{jtype} on {jkey} — ∼{ratio:.2f}x cheaper than {best_alt[0]}")
-                elif ratio >= 0.95:
-                    join_lines.append(
-                        f"{jtype} on {jkey} — cost tied with {best_alt[0]}")
-                else:
-                    join_lines.append(
-                        f"{jtype} on {jkey} — chosen over {best_alt[0]} for whole-plan efficiency")
+            elif valid_alts and jcost > 0:
+                valid_alts.sort(key=lambda x: x[1])
+                strs = []
+                for alt_name, alt_cost in valid_alts:
+                    ratio = alt_cost / jcost
+                    if ratio > 1.05:
+                        strs.append(f"∼{ratio:.1f}x cheaper than {alt_name}")
+                    elif ratio >= 0.95:
+                        strs.append(f"tied with {alt_name}")
+                    else:
+                        strs.append(f"chosen over {alt_name} for whole-plan efficiency")
+                
+                if len(strs) == 1: joined_strs = strs[0]
+                elif len(strs) == 2: joined_strs = f"{strs[0]} and {strs[1]}"
+                else: joined_strs = ", ".join(strs[:-1]) + f", and {strs[-1]}"
+                
+                join_lines.append(f"{jtype} on {jkey} — {joined_strs}")
             else:
                 if jtype == "Nested Loop":
                     join_lines.append(f"{jtype} on {jkey} — default nested loop, likely small outer table")
