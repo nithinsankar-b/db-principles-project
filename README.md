@@ -186,9 +186,9 @@ It does **not** currently expose database host, port, database name, username, o
 Open `preprocessing.py` and update the following values if needed:
 
 ```python
-DB_NAME = "TPC-H"
-DB_USER = "postgres"
-DB_PASS = "postgres"
+DB_NAME = "TPC-H"     // Database name
+DB_USER = "postgres"  // username
+DB_PASS = "postgres"  // password
 DB_HOST = "localhost"
 DB_PORT = "5432"
 ```
